@@ -1,7 +1,24 @@
 {
-  "name": "project-artifacts",
-  "private": true,
-  "version": "0.0.0",
+  "name": "@wlecki/paseo-project-artifacts",
+  "version": "0.1.0",
+  "description": "One tab for everything your agents made: reports, notes, images and spreadsheets, shared across the whole project.",
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "artifacts",
+    "ai-agents",
+    "coding-agents"
+  ],
+  "license": "MIT",
+  "author": "Wojciech Lecki",
+  "homepage": "https://github.com/wlecki/paseo-project-artifacts#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wlecki/paseo-project-artifacts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wlecki/paseo-project-artifacts/issues"
+  },
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -16,7 +33,11 @@
     "assets/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
+    "prepublishOnly": "npm run typecheck"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.4",
@@ -27,6 +48,5 @@
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
     "zod": "^4.4.3"
-  },
-  "description": "One tab for everything your agents made: reports, notes, images and spreadsheets, shared across the whole project."
+  }
 }
