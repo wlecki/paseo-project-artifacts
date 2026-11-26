@@ -1,0 +1,13 @@
+{
+  "id": "project-artifacts",
+  "name": "Project artifacts",
+  "description": "One tab for everything your agents made: reports, notes, images and spreadsheets, shared across the whole project.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshot-explorer.png",
+    "assets/screenshot-tab.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.17.4"
+  }
+}

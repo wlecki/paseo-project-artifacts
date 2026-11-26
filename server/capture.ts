@@ -1,0 +1,172 @@
+import { createHash } from "node:crypto";
+import type { PluginHookContext, PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
+import { WORKSPACE_ID_PATTERN, type ArtifactRecord } from "../shared/artifacts";
+import { capText, deliverableTitle, deliverableVerdict, finalReplyText, type TurnItem } from "./deliverable";
+import { HOOK_WORKSPACE_ALLOWLIST } from "./hook";
+import { resolveProject, withTimeout } from "./project";
+import { settings } from "./settings";
+import { artifactFilePath, listArtifacts, readPrefix, saveArtifact, slugify } from "./store";
+import { forgetTurn, lastToolSave, noteTurnStart } from "./tools";
+
+type TurnEvent = PluginHookPayload<"agent.turn.after">;
+type Paseo = PluginHookContext["paseo"];
+type TimelinePage = Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["timeline"]["refetch"]>>;
+
+const MAX_CAPTURE_BYTES = 200 * 1024;
+const CUT_NOTE = "\n\n[Cut at 200 KB. The full reply is in the agent's chat.]\n";
+const READ_TIMEOUT_MS = 10_000;
+/** Older pages to read when a newer turn already started before the first read. */
+const MAX_PAGES_BACK = 2;
+/** A tool save this long before the turn's first row still counts for the turn. */
+const SAVE_SLACK_MS = 1000;
+/** Recent Markdown and text artifacts compared against a new reply. */
+const DEDUPE_WINDOW = 50;
+/** Hashes of recent captures per project, so the same reply isn't saved twice. */
+const RECENT_LIMIT = 200;
+const recent = new Map<string, Set<string>>();
+
+function normalize(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function hashOf(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function remember(slug: string, hash: string): void {
+  let hashes = recent.get(slug);
+  if (!hashes) {
+    hashes = new Set();
+    recent.set(slug, hashes);
+  }
+  hashes.add(hash);
+  if (hashes.size > RECENT_LIMIT) hashes.delete(hashes.values().next().value as string);
+}
+
+/** Replies shorter than this are chat, and skipping them isn't worth a log line. */
+const LOG_SKIPS_FROM_CHARS = 400;
+
+function skip(agentId: string, reason: string, reply?: string): void {
+  if (reply === undefined || reply.length < LOG_SKIPS_FROM_CHARS) return;
+  console.log(`[artifacts] reply of agent ${agentId} not saved: ${reason}`);
+}
+
+/** The turn's rows. Pages back a little when a newer turn or a notice row is already the latest. */
+async function readTurn(paseo: Paseo, agentId: string, turnId: string) {
+  const timeline = paseo.agents.ref(agentId).timeline;
+  const read = (options: Parameters<typeof timeline.refetch>[0]): Promise<TimelinePage> =>
+    withTimeout(timeline.refetch(options), READ_TIMEOUT_MS, "timeline read");
+  let page = await read({ direction: "tail", limit: 1, wholeTurns: true });
+  for (let back = 0; ; back++) {
+    const entries = page.entries.filter((entry) => entry.turnId === turnId);
+    if (entries.length > 0 || back >= MAX_PAGES_BACK || !page.hasOlder || !page.startCursor) return entries;
+    page = await read({ direction: "before", cursor: page.startCursor, limit: 1, wholeTurns: true });
+  }
+}
+
+/** A recent Markdown or text artifact with the same text, whoever saved it. */
+async function findSameText(slug: string, records: ArtifactRecord[], text: string): Promise<ArtifactRecord | null> {
+  const wanted = normalize(text);
+  const bytes = Buffer.byteLength(text, "utf8");
+  const candidates = records
+    .filter((record) => record.kind === "markdown" || record.kind === "text")
+    .slice(0, DEDUPE_WINDOW)
+    .filter((record) => record.size >= bytes * 0.8 && record.size <= bytes * 1.25);
+  for (const record of candidates) {
+    const stored = await readPrefix(artifactFilePath(slug, record), MAX_CAPTURE_BYTES * 2).catch(() => null);
+    if (stored && !stored.truncated && normalize(stored.buffer.toString("utf8")) === wanted) return record;
+  }
+  return null;
+}
+
+/** Latin titles become a slug. Others would all slug to "artifact", so they get the date instead. */
+function filenameFor(title: string): string {
+  const slug = slugify(title);
+  return /[a-z0-9]/i.test(title) && slug !== "artifact" ? `${slug}.md` : `reply-${new Date().toISOString().slice(0, 10)}.md`;
+}
+
+async function captureTurn(event: TurnEvent, { paseo, signal }: PluginHookContext): Promise<void> {
+  const { agent, turnId, outcome } = event;
+  if (!settings().captureAnswers) return;
+  if (outcome.kind !== "completed" || turnId === null) return;
+  // A child agent's reply goes to its parent, not to the user. Background agents are helpers.
+  if (agent.background || agent.parentAgentId !== null) return;
+  const workspaceId = agent.workspaceId;
+  if (!workspaceId || !WORKSPACE_ID_PATTERN.test(workspaceId)) return;
+  if (HOOK_WORKSPACE_ALLOWLIST && !HOOK_WORKSPACE_ALLOWLIST.includes(workspaceId)) return;
+
+  const entries = await readTurn(paseo, agent.id, turnId);
+  if (entries.length === 0) return;
+  const items: TurnItem[] = entries.map((entry) => entry.item);
+  const reply = finalReplyText(items);
+  if (!reply) return;
+
+  // The agent already saved something with the tool in this turn, so it chose what to keep.
+  // The turn id is the main signal; the time check covers a save made before turn.before arrived.
+  const save = lastToolSave(agent.id);
+  if (save) {
+    const turnStart = entries.reduce((first, entry) => Math.min(first, Date.parse(entry.timestamp)), Infinity);
+    if (save.turnId === turnId || save.turnId === null || !(save.at < turnStart - SAVE_SLACK_MS)) {
+      return skip(agent.id, "the agent saved an artifact in this turn", reply);
+    }
+  }
+
+  const text = capText(`${reply}\n`, MAX_CAPTURE_BYTES, CUT_NOTE);
+  const verdict = deliverableVerdict(text, items);
+  if (!verdict.accept) return skip(agent.id, verdict.reason, reply);
+
+  const project = await resolveProject(paseo, workspaceId);
+  const hash = hashOf(normalize(text));
+  if (recent.get(project.slug)?.has(hash)) return skip(agent.id, "same text saved before", reply);
+  // Claim the hash before any await, so a second event for the same text can't save it too.
+  remember(project.slug, hash);
+  try {
+    const records = await listArtifacts(project.slug);
+    const same = await findSameText(project.slug, records, text);
+    if (same) return skip(agent.id, `same text as artifact ${same.id}`, reply);
+    const title = deliverableTitle(text);
+    // A reprint of a document the agent revised keeps one record per title.
+    const earlier = records.find(
+      (record) => record.origin === "auto" && record.agentId === agent.id && record.title === title,
+    );
+    const record = await saveArtifact({
+      storeKey: project.slug,
+      title,
+      description: "Saved automatically from the agent's reply",
+      content: text,
+      filename: earlier ? earlier.filename : filenameFor(title),
+      replaceId: earlier?.id,
+      agent: { id: agent.id, title: agent.title, provider: agent.provider },
+      workspace: { id: workspaceId, name: project.workspaceName },
+      origin: "auto",
+      signal,
+    });
+    console.log(`[artifacts] saved reply of agent ${agent.id} as ${record.id}${earlier ? " (replaced)" : ""}`);
+  } catch (error) {
+    recent.get(project.slug)?.delete(hash);
+    throw error;
+  }
+}
+
+/**
+ * Saves an agent's final reply as a Markdown artifact when it reads like a standalone document.
+ * Off with the "captureAnswers" setting. Errors are logged and never reach the agent.
+ */
+export function registerCaptureHook(server: PluginServerContext): () => void {
+  const removeBefore = server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+    noteTurnStart(agent.id, turnId);
+  });
+  const removeAfter = server.addHook("agent.turn.after", async (event, context) => {
+    try {
+      await captureTurn(event, context);
+    } catch (error) {
+      console.error("[artifacts] could not capture an agent reply", error);
+    } finally {
+      forgetTurn(event.agent.id, event.turnId);
+    }
+  });
+  return () => {
+    removeBefore();
+    removeAfter();
+  };
+}
