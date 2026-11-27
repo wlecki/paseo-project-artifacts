@@ -1,6 +1,7 @@
 {
   "name": "@wlecki/paseo-project-artifacts",
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "private": true,
   "description": "One tab for everything your agents made: reports, notes, images and spreadsheets, shared across the whole project.",
   "keywords": [
     "paseo",
@@ -33,11 +34,7 @@
     "assets/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
-    "prepublishOnly": "npm run typecheck"
-  },
-  "publishConfig": {
-    "access": "public"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.4",
