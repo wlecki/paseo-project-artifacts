@@ -386,10 +386,8 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
         <View style={styles.empty}>
           <Text style={styles.emptyTitle}>No artifacts yet</Text>
           <Text style={styles.body}>
-            Reports, research notes, images and spreadsheets that agents in any workspace of this project
-            save with the artifacts_save tool show up here. Agents get the tool automatically when their
-            session opens. Final replies that read like a document are saved here too, marked "auto", while
-            "Save finished answers automatically" is on in the plugin settings.
+            Reports, research notes, images and spreadsheets that agents in this project save show up
+            here. Chat replies that read like a document are saved too, marked "auto".
           </Text>
           <Pressable
             accessibilityRole="button"

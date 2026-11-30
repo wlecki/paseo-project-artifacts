@@ -41,7 +41,7 @@ export function ArtifactSettingsScreen({ theme }: PluginSurfaceProps) {
         />
         <SettingsSwitch
           label="Save finished answers automatically"
-          hint="When an agent finishes a turn, the plugin reads its final reply and saves it to the artifact store if it looks like a standalone document: section headings, enough text, not a coding or status report, no credentials. Every agent in the project can read saved replies, and they stay after the chat is deleted. Child and background agents are skipped."
+          hint="Reads each agent's final reply when a turn ends and saves it if it looks like a standalone document. Every agent in the project can read saved replies, and they stay after the chat is deleted."
           value={values.captureAnswers}
           disabled={state.saving}
           onValueChange={(captureAnswers) => update({ captureAnswers })}
