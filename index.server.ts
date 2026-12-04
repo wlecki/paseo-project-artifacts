@@ -6,7 +6,17 @@ import {
   previewArtifactRpc,
   watchArtifactsSubscription,
 } from "./shared/artifacts";
-import { handleDelete, handleList, handleOpen, handlePreview, handleWatch } from "./server/handlers";
+import { searchArtifactsRpc } from "./shared/attach";
+import { chatTextRpc } from "./shared/chat";
+import { handleSearch } from "./server/attach";
+import {
+  handleChatText,
+  handleDelete,
+  handleList,
+  handleOpen,
+  handlePreview,
+  handleWatch,
+} from "./server/handlers";
 import { registerCaptureHook } from "./server/capture";
 import { registerSessionHook } from "./server/hook";
 import { registerPermissionHook } from "./server/permissions";
@@ -18,6 +28,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(openArtifactRpc, handleOpen);
   server.handle(deleteArtifactRpc, handleDelete);
   server.handle(watchArtifactsSubscription, handleWatch);
+  server.handle(chatTextRpc, handleChatText);
+  server.handle(searchArtifactsRpc, handleSearch);
   const stopSettings = registerArtifactSettings(server);
   const removeSessionHook = registerSessionHook(server);
   const removePermissionHook = registerPermissionHook(server);

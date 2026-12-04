@@ -10,6 +10,8 @@ A [Paseo](https://paseo.sh) plugin that keeps what your agents make for you in o
 - When an agent answers with a standalone document in the chat, the plugin saves that reply too, marked "auto".
 - The list is shared by every workspace and worktree of a project, so agents can find and reuse each other's work.
 - The tab previews Markdown, text and images. Other files open in their default app.
+- "Add to chat" puts a reference or the full text of an artifact into the chat next to the panel.
+- "Attach project artifact" in the composer lists artifacts from all projects on the host, newest first, including auto-saved replies and projects removed from Paseo whose folder still exists. The attached text is a snapshot taken when the picker lists it: up to 20 KB of text, or the stored path for images and other files.
 
 ![Project artifacts as a full tab](assets/screenshot-tab.png)
 

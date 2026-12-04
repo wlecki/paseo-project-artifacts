@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ArtifactsPanel } from "./client/artifacts-panel";
 import { ArtifactSettingsScreen } from "./client/settings-screen";
+import { artifactAttachmentSource } from "./shared/attach";
 
 export default function contribute(client: PluginClientContext) {
   client.addWorkspacePanel({
@@ -16,6 +17,7 @@ export default function contribute(client: PluginClientContext) {
     icon: "Package",
     Component: ArtifactSettingsScreen,
   });
+  client.addAttachmentSource(artifactAttachmentSource);
   client.addCommandCenterItem({
     id: "open-artifacts",
     title: "Open project artifacts",

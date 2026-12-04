@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { constants as fsConstants } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -383,6 +384,52 @@ export async function followProjectSlug(projectId: string, slug: string): Promis
   return run;
 }
 
+/** projectId -> store slug for every project the plugin has seen. A copy, safe to keep. */
+export async function knownProjectSlugs(): Promise<Map<string, string>> {
+  return new Map(await loadProjectSlugs());
+}
+
+/** Store keys of every project that has a store folder under the store root. */
+export async function listStoreKeys(): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(STORE_ROOT, { withFileTypes: true });
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && STORE_KEY_PATTERN.test(entry.name))
+    .filter((entry) => entry.name !== "." && entry.name !== ".." && !TEMP_DIR_PATTERN.test(entry.name))
+    .map((entry) => entry.name);
+}
+
+/**
+ * Reads a project's index without the lock and without any write: no sweep, no rebuild of a
+ * damaged file. For search, which must not change anything on disk. Missing index: []. A damaged
+ * or newer index throws, so the caller can skip that project.
+ */
+export async function peekArtifacts(storeKey: string): Promise<ArtifactRecord[]> {
+  let raw: string;
+  try {
+    raw = await readFile(indexPath(storeKey), "utf8");
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+  const document = JSON.parse(raw) as { version?: unknown; artifacts?: unknown } | null;
+  if (!document || typeof document !== "object" || !Array.isArray(document.artifacts)) {
+    throw new Error("index.json has no artifacts list");
+  }
+  if (document.version !== 1) throw new Error(`index.json has version ${String(document.version)}`);
+  const records: ArtifactRecord[] = [];
+  for (const entry of document.artifacts) {
+    const result = artifactRecord.safeParse(entry);
+    if (result.success) records.push(result.data);
+  }
+  return records;
+}
+
 export async function listArtifacts(storeKey: string): Promise<ArtifactRecord[]> {
   const { records } = await withLock(storeKey, () => loadIndex(storeKey));
   return [...records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -396,14 +443,17 @@ export async function getArtifact(storeKey: string, id: string): Promise<Artifac
   return record;
 }
 
-/** Reads at most maxBytes from the start of a file. */
+/** Reads at most maxBytes from the start of a file. Refuses symlinks and anything not a regular file. */
 export async function readPrefix(
   file: string,
   maxBytes: number,
 ): Promise<{ buffer: Buffer; truncated: boolean }> {
-  const handle = await open(file, "r");
+  // O_NOFOLLOW is missing on Windows; there the regular-file check below still applies.
+  const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
-    const { size } = await handle.stat();
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error(`${path.basename(file)} is not a regular file`);
+    const { size } = info;
     const length = Math.min(size, maxBytes);
     const buffer = Buffer.alloc(length);
     let offset = 0;

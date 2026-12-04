@@ -1,12 +1,17 @@
 import {
+  type AgentRef,
+  type PluginComposer,
   type PluginWorkspacePanelProps,
+  useAgent,
+  useAgents,
+  useComposers,
   useRpc,
   useSubscription,
   useTabState,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import {
@@ -18,6 +23,7 @@ import {
   previewArtifactRpc,
   watchArtifactsSubscription,
 } from "../shared/artifacts";
+import { blockSeparator, chatTextRpc, fullTextBlock, referenceLine } from "../shared/chat";
 import { formatSize, formatWhen, kindIcon } from "./format";
 
 type Theme = PluginWorkspacePanelProps["theme"];
@@ -88,6 +94,19 @@ function useStyles(theme: Theme, compact: boolean) {
         padding: pad,
         backgroundColor: theme.colors.surface1,
       },
+      chatBox: {
+        gap: 8,
+        padding: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 8,
+      },
+      chatRow: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        alignItems: "center" as const,
+        gap: 8,
+      },
       code: {
         color: theme.colors.foreground,
         fontFamily: "monospace",
@@ -125,6 +144,63 @@ function ActionButton({
       <Icon name={icon} size={14} color={danger ? theme.colors.statusDanger : theme.colors.foreground} />
       <Text style={danger ? styles.buttonDangerText : styles.buttonText}>{label}</Text>
     </Pressable>
+  );
+}
+
+/**
+ * Appends text to the end of a composer's prompt as its own block and puts the cursor after it.
+ * Appending (not insertText) never splits a sentence at the cursor or replaces a selection.
+ */
+function addToComposer(composer: PluginComposer, text: string): void {
+  const before = composer.prompt;
+  const next = before + blockSeparator(before) + text;
+  composer.setPrompt(next);
+  // A rejected focus (the chat is gone or off screen) is fine to ignore.
+  composer.focus({ selection: { start: next.length, end: next.length } }).catch(() => undefined);
+}
+
+function agentLabel(agent: { title: string | null; provider: string } | null): string {
+  return agent?.title || (agent ? `${agent.provider} agent` : "agent");
+}
+
+/**
+ * One chat of the workspace. Registers its composer so the focused one can be named, and shows a
+ * button while the user picks a chat. Renders nothing for an archived agent (no composer).
+ */
+function AgentTarget({
+  agentRef,
+  showButton,
+  styles,
+  theme,
+  names,
+  onPick,
+}: {
+  agentRef: AgentRef;
+  showButton: boolean;
+  styles: Styles;
+  theme: Theme;
+  names: Map<PluginComposer, string>;
+  onPick: (composer: PluginComposer, title: string) => void;
+}) {
+  const agent = useAgent(agentRef);
+  const [composer] = useComposers({ agentId: agentRef.id });
+  const title = agentLabel(agent);
+  useEffect(() => {
+    if (!composer) return;
+    names.set(composer, title);
+    return () => {
+      names.delete(composer);
+    };
+  }, [composer, title, names]);
+  if (!showButton || !composer) return null;
+  return (
+    <ActionButton
+      styles={styles}
+      theme={theme}
+      icon="MessageSquare"
+      label={title}
+      onPress={() => onPick(composer, title)}
+    />
   );
 }
 
@@ -166,7 +242,33 @@ function ArtifactDetail({
   const preview = useRpc(previewArtifactRpc);
   const open = useRpc(openArtifactRpc);
   const remove = useRpc(deleteArtifactRpc);
+  const chatText = useRpc(chatTextRpc);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  /** Text waiting for the user to pick a chat, when no chat is focused. */
+  const [pending, setPending] = useState<string | null>(null);
+  const [chatBusy, setChatBusy] = useState(false);
+  // State updates are async, so a fast double tap needs a ref to see the first tap.
+  const chatBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const recordIdRef = useRef(record.id);
+  recordIdRef.current = record.id;
+  const [focused] = useComposers({ focused: true });
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const composerNames = useRef(new Map<PluginComposer, string>()).current;
+  const agentRefs = useAgents({
+    where: (agent) => agent.workspaceId === workspaceId && !agent.background && agent.status !== "closed",
+    orderBy: ["lastActivityAt", "desc"],
+  });
+  const isText = record.kind === "markdown" || record.kind === "text";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -199,6 +301,74 @@ function ArtifactDetail({
   const data = previewQuery.data;
   const by = record.agentTitle ?? record.provider ?? "unknown agent";
   const where = record.workspaceName ? ` · ${record.workspaceName}` : "";
+
+  async function copyFallback(text: string, message: string) {
+    try {
+      await copyText(text);
+      toast.show(message, { variant: "success" });
+    } catch {
+      toast.error("Could not copy the text.");
+    }
+  }
+
+  async function addToChat(mode: "reference" | "full") {
+    if (chatBusyRef.current) return;
+    chatBusyRef.current = true;
+    setChatBusy(true);
+    const id = record.id;
+    let text: string;
+    try {
+      const result = await chatText({ workspaceId, id: record.id, withText: mode === "full" });
+      text =
+        mode === "full" && result.text !== null
+          ? `${fullTextBlock(record, result.path, result.text, result.truncated)}\n\n`
+          : referenceLine(record, result.path);
+    } catch (error) {
+      if (mountedRef.current) toast.error(error instanceof Error ? error.message : "Could not read the artifact.");
+      return;
+    } finally {
+      chatBusyRef.current = false;
+      if (mountedRef.current) setChatBusy(false);
+    }
+    // The user left this artifact while the text loaded: don't add it anywhere.
+    if (!mountedRef.current || recordIdRef.current !== id) return;
+    // Read the latest state: the focused chat may have changed during the request.
+    const target = focusedRef.current;
+    if (target) {
+      addToComposer(target, text);
+      const name = composerNames.get(target);
+      toast.show(name ? `Added to ${name}` : "Added to chat", { variant: "success" });
+      setChatOpen(false);
+      return;
+    }
+    // Count only chats that have a composer: archived agents have none.
+    if (composerNames.size === 0) {
+      setChatOpen(false);
+      await copyFallback(text, "Copied. There is no chat in this workspace to add it to.");
+      return;
+    }
+    setPending(text);
+  }
+
+  const targets = agentRefs.map((agentRef) => (
+    <AgentTarget
+      key={agentRef.key}
+      agentRef={agentRef}
+      showButton={pending !== null}
+      styles={styles}
+      theme={theme}
+      names={composerNames}
+      onPick={pickChat}
+    />
+  ));
+
+  function pickChat(composer: PluginComposer, title: string) {
+    if (pending === null) return;
+    addToComposer(composer, pending);
+    toast.show(`Added to ${title}`, { variant: "success" });
+    setPending(null);
+    setChatOpen(false);
+  }
 
   async function copyBody() {
     if (!data || (data.kind !== "text" && data.kind !== "markdown")) return;
@@ -255,6 +425,16 @@ function ArtifactDetail({
           <ActionButton
             styles={styles}
             theme={theme}
+            icon="MessageSquarePlus"
+            label="Add to chat"
+            onPress={() => {
+              setPending(null);
+              setChatOpen(!chatOpen);
+            }}
+          />
+          <ActionButton
+            styles={styles}
+            theme={theme}
             icon="Trash2"
             label={confirmDelete ? "Confirm delete" : "Delete"}
             danger
@@ -264,6 +444,61 @@ function ArtifactDetail({
             }}
           />
         </View>
+        {chatOpen ? (
+          <View style={styles.chatBox}>
+            {pending === null ? (
+              <View style={styles.chatRow}>
+                <Text style={styles.meta}>{chatBusy ? "Reading…" : "Add to chat as:"}</Text>
+                <ActionButton
+                  styles={styles}
+                  theme={theme}
+                  icon="Link"
+                  label="Reference"
+                  onPress={() => void addToChat("reference")}
+                />
+                {isText ? (
+                  <ActionButton
+                    styles={styles}
+                    theme={theme}
+                    icon="Quote"
+                    label="Full text"
+                    onPress={() => void addToChat("full")}
+                  />
+                ) : null}
+              </View>
+            ) : (
+              <Text style={styles.meta}>No chat is focused. Pick one in this workspace:</Text>
+            )}
+            {/* Mounted while the box is open, so the focused chat can be named in the toast. */}
+            {pending === null ? targets : <View style={styles.chatRow}>{targets}</View>}
+            {pending !== null ? (
+              <View style={styles.chatRow}>
+                <ActionButton
+                  styles={styles}
+                  theme={theme}
+                  icon="Copy"
+                  label="Copy instead"
+                  onPress={() => {
+                    const text = pending;
+                    setPending(null);
+                    setChatOpen(false);
+                    void copyFallback(text, "Copied");
+                  }}
+                />
+                <ActionButton
+                  styles={styles}
+                  theme={theme}
+                  icon="X"
+                  label="Cancel"
+                  onPress={() => {
+                    setPending(null);
+                    setChatOpen(false);
+                  }}
+                />
+              </View>
+            ) : null}
+          </View>
+        ) : null}
         {record.kind === "binary" ? (
           <Text style={styles.body}>
             No preview for this file type. Use Open to view it in its default app on the daemon machine.

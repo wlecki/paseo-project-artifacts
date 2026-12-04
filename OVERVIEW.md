@@ -15,6 +15,8 @@ An agent that writes its deliverable as a file in your project isn't covered: tu
 - One list per project, shared by all its workspaces and worktrees. Newest first, with the agent and workspace that made each item.
 - Previews for Markdown, text and images. Other files open in their default app or in their folder.
 - Copy, delete, and a live refresh when an agent saves something.
+- **Add to chat** in an artifact's detail view. "Reference" adds one line with the artifact's id and stored path, so the agent can read it with `artifacts_read`. "Full text" (Markdown and text only) quotes the content, up to 100 KB. The text goes to the focused chat. When no chat is focused, you pick one of the workspace's chats, and with no chats it's copied to the clipboard.
+- **Attach project artifact** in the composer's attach menu. The picker lists artifacts from all projects on the host, newest first, and searches titles, file names and descriptions. Auto-saved replies are included, and so are artifacts of projects removed from Paseo, as long as their folder is still there. The attached text is a snapshot taken when the picker lists the artifact: up to 20 KB of text for Markdown and text, and only the stored path for images and other files. To keep the picker fast, only the first matches carry their text (about 120 KB in total), and the rest carry the path only.
 - Works with any agent provider that receives Paseo's tools.
 
 ## Settings
@@ -29,6 +31,7 @@ All three are on by default, under Settings → Plugins → Project artifacts.
 
 - Files are copied to `~/.paseo/plugin-data/project-artifacts/<project>/` on the daemon machine, outside your projects. Nothing shows up in git, and archiving a worktree keeps them.
 - Every agent in the project can list and read saved artifacts, including auto-saved replies. What an agent reads is sent to that agent's provider, like any other tool result.
+- The attach picker shows artifacts from every project on the host, not only the current one, including removed projects whose folder still exists. What you attach or add to a chat is sent to that agent's provider with your prompt.
 - Saved items stay after the chat is deleted. Nothing cleans up old artifacts yet; delete them in the tab.
 - The plugin makes no network requests. Open and Show in folder start the system's default app.
 - `<project>` comes from Paseo's project key. When that key changes (for example after a first push adds a remote, or a repo rename), the artifacts move along on next use.

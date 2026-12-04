@@ -10,6 +10,7 @@ import type {
   previewArtifactRpc,
   watchArtifactsSubscription,
 } from "../shared/artifacts";
+import { CHAT_TEXT_MAX_BYTES, type chatTextRpc } from "../shared/chat";
 import {
   artifactFilePath,
   deleteArtifact,
@@ -20,6 +21,7 @@ import {
   storeDir,
 } from "./store";
 import { resolveProject } from "./project";
+import { cutUtf8 } from "./snapshot";
 
 const MAX_TEXT_PREVIEW_BYTES = 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 8 * 1024 * 1024;
@@ -56,6 +58,21 @@ export async function handlePreview(
     return { kind: "image", mime: record.mime, base64: (await readFile(file)).toString("base64") };
   }
   return { kind: "unavailable", reason: "No preview for this file type." };
+}
+
+export async function handleChatText(
+  { workspaceId, id, withText }: RpcInput<typeof chatTextRpc>,
+  { paseo }: PluginHandlerContext,
+): Promise<RpcOutput<typeof chatTextRpc>> {
+  const { slug } = await resolveProject(paseo, workspaceId);
+  const record = await getArtifact(slug, id);
+  const file = artifactFilePath(slug, record);
+  if (!withText || (record.kind !== "markdown" && record.kind !== "text")) {
+    return { path: file, text: null, truncated: false };
+  }
+  const { buffer, truncated } = await readPrefix(file, CHAT_TEXT_MAX_BYTES + 4);
+  const cut = cutUtf8(buffer, CHAT_TEXT_MAX_BYTES);
+  return { path: file, text: cut.text, truncated: truncated || cut.truncated };
 }
 
 /**
