@@ -1,5 +1,4 @@
 import { pathToFileURL } from "node:url";
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginAttachmentItem, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { ArtifactRecord } from "../shared/artifacts";
@@ -7,6 +6,8 @@ import { ATTACH_RESOURCE_TYPE, type searchArtifactsRpc } from "../shared/attach"
 import { slugFor, withTimeout } from "./project";
 import { ATTACH_TEXT_MAX_BYTES, type SnapshotContent, attachmentText, cutUtf8 } from "./snapshot";
 import { artifactFilePath, knownProjectSlugs, listStoreKeys, peekArtifacts, readPrefix } from "./store";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 
 const MAX_RESULTS = 30;
 /** An empty query lists the newest artifacts. Fewer, since the user hasn't narrowed anything yet. */

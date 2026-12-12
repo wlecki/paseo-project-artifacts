@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { followProjectSlug } from "./store";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 
 const PROJECT_LIST_TTL_MS = 30_000;
 const LOOKUP_TIMEOUT_MS = 5_000;
