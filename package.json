@@ -1,8 +1,8 @@
 {
   "name": "@wlecki/paseo-project-artifacts",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "One tab for everything your agents made: reports, notes, images and spreadsheets, shared across the whole project.",
+  "description": "Everything your agents make for you, in one tab per project.",
   "keywords": [
     "paseo",
     "paseo-plugin",

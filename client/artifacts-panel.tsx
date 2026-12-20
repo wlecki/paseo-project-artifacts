@@ -11,8 +11,8 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Image, Platform, Pressable, type ScrollView as NativeScrollView, Text, View } from "react-native";
 import { z } from "zod";
 import {
   type ArtifactRecord,
@@ -23,8 +23,9 @@ import {
   previewArtifactRpc,
   watchArtifactsSubscription,
 } from "../shared/artifacts";
-import { blockSeparator, chatTextRpc, fullTextBlock, referenceLine } from "../shared/chat";
+import { blockSeparator, chatTextRpc, fullTextBlock, referenceLine, selectionBlock } from "../shared/chat";
 import { formatSize, formatWhen, kindIcon } from "./format";
+import { selectionAddToChat } from "./web-selection";
 
 type Theme = PluginWorkspacePanelProps["theme"];
 
@@ -182,9 +183,8 @@ function AgentTarget({
   names: Map<PluginComposer, string>;
   onPick: (composer: PluginComposer, title: string) => void;
 }) {
-  const agent = useAgent(agentRef);
+  const title = useAgent(agentRef, agentLabel) ?? "agent";
   const [composer] = useComposers({ agentId: agentRef.id });
-  const title = agentLabel(agent);
   useEffect(() => {
     if (!composer) return;
     names.set(composer, title);
@@ -262,6 +262,25 @@ function ArtifactDetail({
     orderBy: ["lastActivityAt", "desc"],
   });
   const isText = record.kind === "markdown" || record.kind === "text";
+  const scrollRef = useRef<NativeScrollView>(null);
+  // On web, nativeID becomes the DOM id. One per mounted detail view, so the selection popup finds its preview.
+  const previewId = `artifact-preview-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
+  const detailId = `${previewId}-detail`;
+  const scrollY = useRef(0);
+  const pickerY = useRef<number | null>(null);
+  const returnY = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (chatOpen) return;
+    pickerY.current = null;
+    if (returnY.current !== null) {
+      scrollRef.current?.scrollTo({ y: returnY.current, animated: false });
+      returnY.current = null;
+    }
+  }, [chatOpen]);
+
+  // The popup's listeners outlive renders, so they call the latest handler through a ref.
+  const addSelectionRef = useRef<(text: string) => void>(() => undefined);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -269,6 +288,8 @@ function ArtifactDetail({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => selectionAddToChat(previewId, detailId, (text) => addSelectionRef.current(text)), [previewId, detailId]);
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -311,50 +332,76 @@ function ArtifactDetail({
     }
   }
 
-  async function addToChat(mode: "reference" | "full") {
-    if (chatBusyRef.current) return;
+  /**
+   * Every "Add to chat" path ends here: the focused chat, else the chat picker, else the clipboard.
+   * `getText` returns null when it failed (and showed its own error).
+   */
+  async function addToChat(getText: () => Promise<string | null>) {
+    if (chatBusyRef.current) {
+      toast.show("Still reading the artifact, try again in a moment");
+      return;
+    }
     chatBusyRef.current = true;
     setChatBusy(true);
     const id = record.id;
-    let text: string;
+    let text: string | null;
     try {
-      const result = await chatText({ workspaceId, id: record.id, withText: mode === "full" });
-      text =
-        mode === "full" && result.text !== null
-          ? `${fullTextBlock(record, result.path, result.text, result.truncated)}\n\n`
-          : referenceLine(record, result.path);
-    } catch (error) {
-      if (mountedRef.current) toast.error(error instanceof Error ? error.message : "Could not read the artifact.");
-      return;
+      text = await getText();
     } finally {
       chatBusyRef.current = false;
       if (mountedRef.current) setChatBusy(false);
     }
-    // The user left this artifact while the text loaded: don't add it anywhere.
-    if (!mountedRef.current || recordIdRef.current !== id) return;
+    // Reading failed, or the user left this artifact while the text loaded: don't add it anywhere.
+    if (text === null || !mountedRef.current || recordIdRef.current !== id) return;
     // Read the latest state: the focused chat may have changed during the request.
     const target = focusedRef.current;
     if (target) {
       addToComposer(target, text);
       const name = composerNames.get(target);
       toast.show(name ? `Added to ${name}` : "Added to chat", { variant: "success" });
+      returnY.current = null;
+      setPending(null);
       setChatOpen(false);
       return;
     }
     // Count only chats that have a composer: archived agents have none.
     if (composerNames.size === 0) {
+      returnY.current = null;
+      setPending(null);
       setChatOpen(false);
       await copyFallback(text, "Copied. There is no chat in this workspace to add it to.");
       return;
     }
     setPending(text);
+    setChatOpen(true);
+    // The picker sits above the preview, maybe out of view after selecting text further down.
+    if (!chatOpen) returnY.current = scrollY.current;
+    else if (pickerY.current !== null) scrollRef.current?.scrollTo({ y: pickerY.current, animated: true });
   }
+
+  function addArtifact(mode: "reference" | "full") {
+    void addToChat(async () => {
+      try {
+        const result = await chatText({ workspaceId, id: record.id, withText: mode === "full" });
+        return mode === "full" && result.text !== null
+          ? `${fullTextBlock(record, result.path, result.text, result.truncated)}\n\n`
+          : referenceLine(record, result.path);
+      } catch (error) {
+        if (mountedRef.current) toast.error(error instanceof Error ? error.message : "Could not read the artifact.");
+        return null;
+      }
+    });
+  }
+
+  addSelectionRef.current = (selected) => {
+    void addToChat(async () => `${selectionBlock(record.title, selected)}\n\n`);
+  };
 
   const targets = agentRefs.map((agentRef) => (
     <AgentTarget
       key={agentRef.key}
       agentRef={agentRef}
-      showButton={pending !== null}
+      showButton={chatOpen && pending !== null}
       styles={styles}
       theme={theme}
       names={composerNames}
@@ -395,7 +442,15 @@ function ArtifactDetail({
           {record.filename}
         </Text>
       </View>
-      <ScrollView contentContainerStyle={styles.detail}>
+      <ScrollView
+        ref={scrollRef}
+        nativeID={detailId}
+        contentContainerStyle={styles.detail}
+        scrollEventThrottle={100}
+        onScroll={(event) => {
+          scrollY.current = event.nativeEvent.contentOffset.y;
+        }}
+      >
         <Text style={styles.detailTitle} selectable>
           {record.title}
         </Text>
@@ -429,6 +484,7 @@ function ArtifactDetail({
             label="Add to chat"
             onPress={() => {
               setPending(null);
+              returnY.current = null;
               setChatOpen(!chatOpen);
             }}
           />
@@ -444,9 +500,19 @@ function ArtifactDetail({
             }}
           />
         </View>
-        {chatOpen ? (
-          <View style={styles.chatBox}>
-            {pending === null ? (
+        {chatOpen || (Platform.OS === "web" && isText) ? (
+          <View
+            style={chatOpen ? styles.chatBox : { display: "none" }}
+            onLayout={(event) => {
+              if (!chatOpen) return;
+              const { y } = event.nativeEvent.layout;
+              if (pickerY.current === null && pending !== null) {
+                scrollRef.current?.scrollTo({ y, animated: true });
+              }
+              pickerY.current = y;
+            }}
+          >
+            {!chatOpen ? null : pending === null ? (
               <View style={styles.chatRow}>
                 <Text style={styles.meta}>{chatBusy ? "Reading…" : "Add to chat as:"}</Text>
                 <ActionButton
@@ -454,7 +520,7 @@ function ArtifactDetail({
                   theme={theme}
                   icon="Link"
                   label="Reference"
-                  onPress={() => void addToChat("reference")}
+                  onPress={() => addArtifact("reference")}
                 />
                 {isText ? (
                   <ActionButton
@@ -462,16 +528,15 @@ function ArtifactDetail({
                     theme={theme}
                     icon="Quote"
                     label="Full text"
-                    onPress={() => void addToChat("full")}
+                    onPress={() => addArtifact("full")}
                   />
                 ) : null}
               </View>
             ) : (
               <Text style={styles.meta}>No chat is focused. Pick one in this workspace:</Text>
             )}
-            {/* Mounted while the box is open, so the focused chat can be named in the toast. */}
-            {pending === null ? targets : <View style={styles.chatRow}>{targets}</View>}
-            {pending !== null ? (
+            <View style={pending === null ? { display: "none" } : styles.chatRow}>{targets}</View>
+            {chatOpen && pending !== null ? (
               <View style={styles.chatRow}>
                 <ActionButton
                   styles={styles}
@@ -510,11 +575,11 @@ function ArtifactDetail({
             {previewQuery.error instanceof Error ? previewQuery.error.message : "Preview failed."}
           </Text>
         ) : data?.kind === "markdown" ? (
-          <View style={styles.previewBox}>
+          <View style={styles.previewBox} nativeID={previewId}>
             <Markdown>{data.text}</Markdown>
           </View>
         ) : data?.kind === "text" ? (
-          <View style={styles.previewBox}>
+          <View style={styles.previewBox} nativeID={previewId}>
             <Text style={styles.code} selectable>
               {data.text}
             </Text>

@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { ARTIFACT_ID_PATTERN, WORKSPACE_ID_PATTERN } from "./artifacts";
 
-/** Text the "Add to chat" full-text choice reads from the daemon at most. */
+/** Maximum UTF-8 bytes quoted from a selection or full artifact. */
 export const CHAT_TEXT_MAX_BYTES = 100 * 1024;
 
 /** Returns the stored path of an artifact and, for Markdown and text, its content up to a cap. */
@@ -56,6 +56,22 @@ export function fullTextBlock(
     block += `\n\nOnly the first ${capLabel} is quoted above. ${referenceLine(record, path)}`;
   }
   return block;
+}
+
+/** Quote up to 100 KB of UTF-8 text and keep the first line's indentation. */
+export function selectionBlock(title: string, text: string): string {
+  const clean = text.trimEnd().replace(/^\s*[\r\n]/, "");
+  let bytes = 0;
+  let end = 0;
+  for (const char of clean) {
+    const code = char.codePointAt(0)!;
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (bytes > CHAT_TEXT_MAX_BYTES) break;
+    end += char.length;
+  }
+  const quote = asBlockquote(clean.slice(0, end).trimEnd());
+  const note = end < clean.length ? `\n\nOnly the first ${CHAT_TEXT_MAX_BYTES / 1024} KB of the selection is quoted.` : "";
+  return `From project artifact "${title}":\n${quote}${note}`;
 }
 
 /** What to put before a new block so it starts after a blank line. */
