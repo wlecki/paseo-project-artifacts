@@ -34,7 +34,9 @@
     "assets/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
+    "test": "sh tests/run.sh",
+    "check:sdk": "sh scripts/check-sdk.sh"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.4",

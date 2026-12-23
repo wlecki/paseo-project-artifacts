@@ -4,6 +4,7 @@ import { constants as fsConstants } from "node:fs";
 import {
   chmod,
   copyFile,
+  link,
   mkdir,
   open,
   readdir,
@@ -17,9 +18,12 @@ import { homedir } from "node:os";
 import path from "node:path";
 import {
   ARTIFACT_ID_PATTERN,
+  REMOVED_RETENTION_DAYS,
   artifactRecord,
   classifyFilename,
+  removedArtifactRecord,
   type ArtifactRecord,
+  type RemovedArtifactRecord,
 } from "../shared/artifacts";
 
 const PASEO_HOME = process.env.PASEO_HOME || path.join(homedir(), ".paseo");
@@ -29,21 +33,81 @@ const STORE_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const MAX_ARTIFACT_BYTES = 200 * 1024 * 1024;
 const MAX_FILENAME_BYTES = 200;
 const TEMP_DIR_PATTERN = /\.(staging|old)-[0-9a-f]+$/;
+const REMOVED_RETENTION_MS = REMOVED_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/** Longer than any Paseo project id. Mirrors the limit in server/project.ts. */
+const MAX_PROJECT_ID_LENGTH = 4096;
 
 const changes = new EventEmitter();
 changes.setMaxListeners(0);
 const locks = new Map<string, Promise<unknown>>();
 const swept = new Set<string>();
+/** Bumped each time a project's slug mapping changes, so a write can tell its slug went stale. */
+const generations = new Map<string, number>();
+/** The project-list answer (its request number) that set each project's current mapping. */
+const mappingSeqs = new Map<string, number>();
+
+/** The project's store moved to a new slug while a write waited for it. The caller can try again. */
+export class StoreMovedError extends Error {
+  constructor() {
+    super("This project's artifact store moved to a new folder just now. Try again.");
+    this.name = "StoreMovedError";
+  }
+}
+
+/** Moving a project's store to its new key failed. The mapping stays, and the next call retries. */
+export class StoreMoveFailedError extends Error {
+  constructor(detail: string) {
+    super(
+      `Couldn't move this project's artifacts to its new project key (${detail}). ` +
+        `Check that the plugin can write to ${STORE_ROOT}, then try again.`,
+    );
+    this.name = "StoreMoveFailedError";
+  }
+}
+
+
+/** Which project a write is for, and the mapping it looked up. From followProjectSlug. */
+export interface StoreOwner {
+  projectId: string;
+  generation: number;
+}
+
+export interface StoreTicket {
+  slug: string;
+  owner: StoreOwner;
+}
+
+function ticket(projectId: string, slug: string): StoreTicket {
+  return { slug, owner: { projectId, generation: generations.get(projectId) ?? 0 } };
+}
 
 interface LoadedIndex {
   records: ArtifactRecord[];
   /** Entries this version can't parse. Written back as is, so a newer field doesn't get dropped. */
   unknown: unknown[];
+  /** Artifacts an agent removed. Their files stay in files/ until they expire. */
+  removed: RemovedArtifactRecord[];
+  removedUnknown: unknown[];
+}
+
+function emptyIndex(): LoadedIndex {
+  return { records: [], unknown: [], removed: [], removedUnknown: [] };
 }
 
 function assertStoreKey(storeKey: string): void {
   if (!STORE_KEY_PATTERN.test(storeKey) || storeKey === "." || storeKey === "..") {
     throw new Error(`Invalid artifact store key: ${storeKey}`);
+  }
+}
+
+function assertProjectId(projectId: unknown): asserts projectId is string {
+  if (
+    typeof projectId !== "string" ||
+    projectId.trim().length === 0 ||
+    projectId.length > MAX_PROJECT_ID_LENGTH ||
+    /[\u0000-\u001f\u007f]/.test(projectId)
+  ) {
+    throw new Error(`Invalid project id: ${JSON.stringify(projectId)}`);
   }
 }
 
@@ -76,13 +140,18 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
-/** Runs index reads and writes one at a time per project inside this process. */
-function withLock<T>(storeKey: string, task: () => Promise<T>): Promise<T> {
+/**
+ * Runs index reads and writes one at a time per project inside this process. With an owner,
+ * the call is refused before it touches anything when the project's store moved since its
+ * lookup (even a read can sweep temp folders or rebuild a damaged index).
+ */
+function withLock<T>(storeKey: string, task: () => Promise<T>, owner?: StoreOwner): Promise<T> {
   assertStoreKey(storeKey);
   const previous = locks.get(storeKey) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
     .then(async () => {
+      assertOwner(storeKey, owner);
       await sweepTempDirs(storeKey);
       return task();
     });
@@ -93,6 +162,11 @@ function withLock<T>(storeKey: string, task: () => Promise<T>): Promise<T> {
     })
     .catch(() => undefined);
   return next;
+}
+
+/** withLock for a call made for a project: refused when the project's store moved since its lookup. */
+function withOwnerLock<T>(storeKey: string, owner: StoreOwner | undefined, task: () => Promise<T>): Promise<T> {
+  return withLock(storeKey, task, owner);
 }
 
 /** Removes staging and backup folders left behind by a crash or a killed plugin. */
@@ -162,12 +236,38 @@ async function rebuildFromFiles(storeKey: string): Promise<ArtifactRecord[]> {
   return records;
 }
 
+/** The artifact id of an index entry this version may not understand, or null. */
+function entryId(entry: unknown): string | null {
+  const id = entry && typeof entry === "object" ? (entry as Record<string, unknown>).id : undefined;
+  return typeof id === "string" && ARTIFACT_ID_PATTERN.test(id) ? id : null;
+}
+
+/** Ids whose folders must stay: live artifacts and entries this version can't read. */
+function keptIds(index: LoadedIndex): Set<string> {
+  const ids = new Set(index.records.map((record) => record.id));
+  for (const entry of [...index.unknown, ...index.removedUnknown]) {
+    const id = entryId(entry);
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * A write for a project goes only to the store its mapping still names. Call inside the lock:
+ * a move holds the same lock, so the mapping can't change between this check and the write.
+ */
+function assertOwner(storeKey: string, owner: StoreOwner | undefined): void {
+  if (!owner) return;
+  const current = generations.get(owner.projectId) ?? 0;
+  if (current !== owner.generation || projectSlugs?.get(owner.projectId) !== storeKey) throw new StoreMovedError();
+}
+
 async function loadIndex(storeKey: string): Promise<LoadedIndex> {
   let raw: string;
   try {
     raw = await readFile(indexPath(storeKey), "utf8");
   } catch (error) {
-    if (isMissing(error)) return { records: [], unknown: [] };
+    if (isMissing(error)) return emptyIndex();
     throw error;
   }
   let parsed: unknown;
@@ -176,44 +276,52 @@ async function loadIndex(storeKey: string): Promise<LoadedIndex> {
   } catch {
     parsed = undefined;
   }
-  const document = parsed as { version?: unknown; artifacts?: unknown } | undefined;
+  const document = parsed as { version?: unknown; artifacts?: unknown; removed?: unknown } | undefined;
   if (!document || typeof document !== "object" || !Array.isArray(document.artifacts)) {
     // Keep the damaged file for inspection and rebuild what we can from files/.
     const backup = `${indexPath(storeKey)}.corrupt-${Date.now()}`;
     await rename(indexPath(storeKey), backup);
     console.error(`[artifacts] index.json for ${storeKey} was unreadable, moved to ${backup}`);
     const records = await rebuildFromFiles(storeKey);
-    await writeIndex(storeKey, { records, unknown: [] });
-    return { records, unknown: [] };
+    const rebuilt = { ...emptyIndex(), records };
+    await writeIndex(storeKey, rebuilt);
+    return rebuilt;
   }
   if (document.version !== 1) {
     throw new Error(
       `index.json for this project has version ${String(document.version)}. Update the artifacts plugin.`,
     );
   }
-  const records: ArtifactRecord[] = [];
-  const unknown: unknown[] = [];
+  const index = emptyIndex();
   for (const entry of document.artifacts) {
     const result = artifactRecord.safeParse(entry);
-    if (result.success) records.push(result.data);
-    else unknown.push(entry);
+    if (result.success) index.records.push(result.data);
+    else index.unknown.push(entry);
   }
-  return { records, unknown };
+  // Older versions of the plugin don't write this list. They drop it, which leaves the removed
+  // artifacts' folders unlisted on disk but keeps every live artifact.
+  for (const entry of Array.isArray(document.removed) ? document.removed : []) {
+    const result = removedArtifactRecord.safeParse(entry);
+    // Without a readable removal time there is no expiry, so the entry is kept as is.
+    if (result.success && Number.isFinite(Date.parse(result.data.removal.at))) index.removed.push(result.data);
+    else index.removedUnknown.push(entry);
+  }
+  return index;
 }
 
 async function writeIndex(storeKey: string, index: LoadedIndex): Promise<void> {
   const target = indexPath(storeKey);
   await mkdir(path.dirname(target), { recursive: true });
   const temp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  const body = `${JSON.stringify({ version: 1, artifacts: [...index.records, ...index.unknown] }, null, 2)}\n`;
-  const handle = await open(temp, "w", 0o644);
-  try {
-    await handle.writeFile(body, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await rename(temp, target);
+  const removed = [...index.removed, ...index.removedUnknown];
+  const document = {
+    version: 1,
+    artifacts: [...index.records, ...index.unknown],
+    // Only when there is something, so a store without removals looks as it always did.
+    ...(removed.length > 0 ? { removed } : {}),
+  };
+  const body = `${JSON.stringify(document, null, 2)}\n`;
+  await writeFileAtomically(temp, target, body);
 }
 
 function newArtifactId(): string {
@@ -285,21 +393,35 @@ async function exists(target: string): Promise<boolean> {
 // projectKey when its git remote changes (first push, repo rename), and the slug comes from
 // that key. Without this the old folder would just look empty.
 const PROJECTS_FILE = path.join(STORE_ROOT, "projects.json");
+/**
+ * The mapping in force. It always matches where the stores are on disk, so it changes as soon as
+ * a store moved, even when projects.json couldn't be written yet. Replaced, never changed in place.
+ */
 let projectSlugs: Map<string, string> | null = null;
+/** projects.json is behind projectSlugs. No mapping changes or tickets until it's written. */
+let unsaved = false;
+let projectSlugsLoad: Promise<Map<string, string>> | null = null;
 let projectsLock: Promise<unknown> = Promise.resolve();
 
-async function loadProjectSlugs(): Promise<Map<string, string>> {
-  if (projectSlugs) return projectSlugs;
+/** One read of projects.json for every caller, so a slow read can't replace a newer mapping. */
+function loadProjectSlugs(): Promise<Map<string, string>> {
+  if (projectSlugs) return Promise.resolve(projectSlugs);
+  projectSlugsLoad ??= readProjectSlugs().then((map) => (projectSlugs ??= map));
+  return projectSlugsLoad;
+}
+
+async function readProjectSlugs(): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   try {
     const doc = JSON.parse(await readFile(PROJECTS_FILE, "utf8")) as { projects?: Record<string, unknown> };
     for (const [projectId, slug] of Object.entries(doc.projects ?? {})) {
-      if (typeof slug === "string" && STORE_KEY_PATTERN.test(slug)) map.set(projectId, slug);
+      if (typeof slug === "string" && STORE_KEY_PATTERN.test(slug) && slug !== "." && slug !== "..") {
+        map.set(projectId, slug);
+      }
     }
   } catch (error) {
     if (!isMissing(error)) console.error("[artifacts] projects.json unreadable, starting a new one", error);
   }
-  projectSlugs = map;
   return map;
 }
 
@@ -307,17 +429,46 @@ async function saveProjectSlugs(map: Map<string, string>): Promise<void> {
   await mkdir(STORE_ROOT, { recursive: true });
   const temp = `${PROJECTS_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   const body = `${JSON.stringify({ version: 1, projects: Object.fromEntries(map) }, null, 2)}\n`;
-  const handle = await open(temp, "w", 0o644);
-  try {
-    await handle.writeFile(body, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await rename(temp, PROJECTS_FILE);
+  await writeFileAtomically(temp, PROJECTS_FILE, body);
 }
 
-/** Moves one project's store to a new slug, merging when the target already exists. */
+/** Writes and syncs a temp file, then renames it over the target. No temp file stays behind. */
+async function writeFileAtomically(temp: string, target: string, body: string): Promise<void> {
+  try {
+    const handle = await open(temp, "w", 0o644);
+    try {
+      await handle.writeFile(body, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, target);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+interface EntryGroup {
+  records: ArtifactRecord[];
+  removed: RemovedArtifactRecord[];
+  unknown: unknown[];
+  removedUnknown: unknown[];
+}
+
+function addGroup(index: LoadedIndex, group: EntryGroup): void {
+  index.records.push(...group.records);
+  index.removed.push(...group.removed);
+  index.unknown.push(...group.unknown);
+  index.removedUnknown.push(...group.removedUnknown);
+}
+
+/**
+ * Moves one project's store to a new slug, merging when the target already exists. Entries
+ * that share an id share a folder, so they move together or stay together. The old folder is
+ * deleted only when nothing is left in it; otherwise it keeps an index of what stayed. A merge
+ * that stopped halfway can run again: folders it already moved are recognized.
+ */
 async function moveStore(from: string, to: string): Promise<void> {
   await withLock(from, () =>
     withLock(to, async () => {
@@ -329,59 +480,160 @@ async function moveStore(from: string, to: string): Promise<void> {
       }
       const source = await loadIndex(from);
       const target = await loadIndex(to);
-      const taken = new Set(target.records.map((record) => record.id));
+      const taken = new Set([
+        ...target.records.map((record) => record.id),
+        ...target.removed.map((record) => record.id),
+        ...[...target.unknown, ...target.removedUnknown].map(entryId).filter((id) => id !== null),
+      ]);
+      const groups = new Map<string, EntryGroup>();
+      const groupOf = (id: string): EntryGroup => {
+        let group = groups.get(id);
+        if (!group) {
+          group = { records: [], removed: [], unknown: [], removedUnknown: [] };
+          groups.set(id, group);
+        }
+        return group;
+      };
+      for (const record of source.records) groupOf(record.id).records.push(record);
+      for (const record of source.removed) groupOf(record.id).removed.push(record);
+      // An entry without a usable id has no folder, so it can go straight to the target. A merge
+      // that stopped halfway may have copied it already.
+      const copyOnce = (entry: unknown, into: unknown[]) => {
+        const text = JSON.stringify(entry);
+        if (!into.some((other) => JSON.stringify(other) === text)) into.push(entry);
+      };
+      for (const entry of source.unknown) {
+        const id = entryId(entry);
+        if (id) groupOf(id).unknown.push(entry);
+        else copyOnce(entry, target.unknown);
+      }
+      for (const entry of source.removedUnknown) {
+        const id = entryId(entry);
+        if (id) groupOf(id).removedUnknown.push(entry);
+        else copyOnce(entry, target.removedUnknown);
+      }
+      const left = emptyIndex();
       await mkdir(filesDir(to), { recursive: true });
-      for (const record of source.records) {
-        if (taken.has(record.id)) continue;
-        const fromDir = path.join(filesDir(from), record.id);
-        if (await exists(fromDir)) await rename(fromDir, path.join(filesDir(to), record.id));
-        target.records.push(record);
-        taken.add(record.id);
-        // Write after every move, so a failure halfway leaves no file outside an index.
+      // The index is written after each group. A crash between a folder move and that write
+      // leaves one folder that only the old index lists; the next run finds it gone from the old
+      // store and lists it in the new one.
+      for (const [id, group] of groups) {
+        const fromDir = path.join(filesDir(from), id);
+        const toDir = path.join(filesDir(to), id);
+        if (taken.has(id)) {
+          // Moved by an earlier merge that stopped before it cleaned up the old store.
+          if (!(await exists(fromDir)) && (await exists(toDir))) continue;
+          addGroup(left, group);
+          continue;
+        }
+        if (await exists(fromDir)) await rename(fromDir, toDir);
+        addGroup(target, group);
+        taken.add(id);
         await writeIndex(to, target);
       }
-      if (source.unknown.length > 0) {
-        target.unknown.push(...source.unknown);
-        await writeIndex(to, target);
+      await writeIndex(to, target);
+      const stray = (await readdir(filesDir(from)).catch(() => [] as string[])).filter(
+        (name) => !TEMP_DIR_PATTERN.test(name),
+      );
+      const leftovers = [left.records, left.removed, left.unknown, left.removedUnknown].some((list) => list.length > 0);
+      if (leftovers || stray.length > 0) {
+        await writeIndex(from, left);
+        console.error(
+          `[artifacts] merged store ${from} into ${to}, but ${stray.length} folder(s) stayed in ${from}; nothing was deleted`,
+        );
+      } else {
+        await rm(storeDir(from), { recursive: true, force: true });
+        console.log(`[artifacts] project key changed, merged store ${from} into ${to}`);
       }
-      await rm(storeDir(from), { recursive: true, force: true });
-      console.log(`[artifacts] project key changed, merged store ${from} into ${to}`);
     }),
   );
   emitChange(to);
 }
 
+/** Old tickets for the project stop working from here on. */
+function retire(projectId: string): void {
+  generations.set(projectId, (generations.get(projectId) ?? 0) + 1);
+}
+
+/**
+ * Moves a project's store from one slug to another, or only waits for the old store's running
+ * calls when another project keeps using it. Either way, every write the project started
+ * before this finished first. Call retire(projectId) first, so its old tickets fail from then on.
+ */
+async function relocate(projectId: string, from: string, to: string, others: Map<string, string>): Promise<void> {
+  const shared = [...others].some(([id, other]) => id !== projectId && other === from);
+  try {
+    if (shared) {
+      await withLock(from, async () => undefined);
+      console.log(`[artifacts] store ${from} is shared with another project, not moving it`);
+    } else {
+      await moveStore(from, to);
+    }
+  } catch (error) {
+    console.error(`[artifacts] could not move store ${from} to ${to}, will retry`, error);
+    throw new StoreMoveFailedError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function persistProjectSlugs(map: Map<string, string>): Promise<void> {
+  try {
+    await saveProjectSlugs(map);
+    unsaved = false;
+  } catch (error) {
+    unsaved = true;
+    throw new StoreMoveFailedError(`projects.json: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 /**
  * Returns the store slug for a project and moves its store when the project's key changed.
- * A store another projectId still uses stays where it is.
+ * A store another projectId still uses stays where it is. `keySeq` is the number of the
+ * project-list answer the key came from: an answer older than the one that set the current
+ * mapping is stale and never moves the store back.
+ *
+ * A failed move throws and keeps the old mapping; the next call tries again. When the move
+ * worked but projects.json couldn't be written, the mapping in memory follows the store and
+ * every later call first writes projects.json, refusing to go on until that works. So at most
+ * one move is ever missing from projects.json, and a restart in that state is safe: the store
+ * is gone from the old slug, so the next lookup only records where it is.
  */
-export async function followProjectSlug(projectId: string, slug: string): Promise<string> {
+export async function followProjectSlug(
+  projectId: string,
+  slug: string,
+  options: { keySeq?: number } = {},
+): Promise<StoreTicket> {
+  const { keySeq } = options;
+  assertProjectId(projectId);
   assertStoreKey(slug);
-  if (projectSlugs?.get(projectId) === slug) return slug;
   const run = projectsLock.catch(() => undefined).then(async () => {
     const map = await loadProjectSlugs();
+    if (unsaved) await persistProjectSlugs(map);
     const previous = map.get(projectId);
-    if (previous === slug) return slug;
-    if (previous) {
-      const shared = [...map].some(([id, other]) => id !== projectId && other === previous);
-      if (shared) {
-        console.log(`[artifacts] store ${previous} is shared with another project, not moving it`);
-      } else {
-        try {
-          await moveStore(previous, slug);
-        } catch (error) {
-          // Keep the old mapping so the next call tries again.
-          console.error(`[artifacts] could not move store ${previous} to ${slug}, will retry`, error);
-          return slug;
-        }
-      }
+    const mappedBy = mappingSeqs.get(projectId);
+    if (previous === slug) {
+      if (keySeq !== undefined && (mappedBy === undefined || keySeq > mappedBy)) mappingSeqs.set(projectId, keySeq);
+      return ticket(projectId, slug);
     }
-    map.set(projectId, slug);
-    await saveProjectSlugs(map);
-    return slug;
+    if (previous !== undefined && keySeq !== undefined && mappedBy !== undefined && keySeq < mappedBy) {
+      return ticket(projectId, previous);
+    }
+    retire(projectId);
+    if (previous) await relocate(projectId, previous, slug, map);
+    const next = new Map(map);
+    next.set(projectId, slug);
+    projectSlugs = next;
+    if (keySeq !== undefined) mappingSeqs.set(projectId, keySeq);
+    else mappingSeqs.delete(projectId);
+    await persistProjectSlugs(next);
+    return ticket(projectId, slug);
   });
   projectsLock = run;
   return run;
+}
+
+/** The slug projects.json has for a project, without changing anything. */
+export async function knownProjectSlug(projectId: string): Promise<string | undefined> {
+  return (await loadProjectSlugs()).get(projectId);
 }
 
 /** projectId -> store slug for every project the plugin has seen. A copy, safe to keep. */
@@ -430,17 +682,20 @@ export async function peekArtifacts(storeKey: string): Promise<ArtifactRecord[]>
   return records;
 }
 
-export async function listArtifacts(storeKey: string): Promise<ArtifactRecord[]> {
-  const { records } = await withLock(storeKey, () => loadIndex(storeKey));
+export async function listArtifacts(storeKey: string, owner?: StoreOwner): Promise<ArtifactRecord[]> {
+  const { records } = await withLock(storeKey, () => loadIndex(storeKey), owner);
   return [...records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function getArtifact(storeKey: string, id: string): Promise<ArtifactRecord> {
+export async function getArtifact(storeKey: string, id: string, owner?: StoreOwner): Promise<ArtifactRecord> {
   assertArtifactId(id);
-  const { records } = await withLock(storeKey, () => loadIndex(storeKey));
+  const { records, removed } = await withLock(storeKey, () => loadIndex(storeKey), owner);
   const record = records.find((artifact) => artifact.id === id);
-  if (!record) throw new Error(`No artifact ${id} in this project`);
-  return record;
+  if (record) return record;
+  if (removed.some((artifact) => artifact.id === id)) {
+    throw new Error(`Artifact ${id} was removed. The user can restore it under Recently removed in the Artifacts tab.`);
+  }
+  throw new Error(`No artifact ${id} in this project`);
 }
 
 /** Reads at most maxBytes from the start of a file. Refuses symlinks and anything not a regular file. */
@@ -477,13 +732,33 @@ export interface SaveArtifactInput {
   /** Absolute, already checked path to an existing file to copy in. */
   sourcePath?: string;
   filename?: string;
-  /** Replace the file of an existing artifact and keep its id. */
+  /**
+   * Replace the file of an existing artifact and keep its id. When another agent saved the
+   * artifact, its old version is kept under Recently removed with a new id.
+   */
   replaceId?: string;
   agent: { id: string | null; title: string | null; provider: string | null };
   workspace: { id: string | null; name: string | null };
+  /**
+   * With replaceId: replace only the version the caller saw. When someone saved another version
+   * since, a new artifact is saved instead.
+   */
+  replaceIfUnchanged?: Pick<ArtifactRecord, "updatedAt" | "agentId" | "origin">;
   /** How the artifact got here. Defaults to "tool". */
   origin?: ArtifactRecord["origin"];
   signal?: AbortSignal;
+  /** The project the write is for. Refused when the project's store moved since the lookup. */
+  owner?: StoreOwner;
+}
+
+/** A second name for a file that is never written in place, or a copy where links don't work. */
+async function linkOrCopy(from: string, to: string): Promise<void> {
+  try {
+    await link(from, to);
+  } catch (error) {
+    if (isMissing(error)) throw error;
+    await copyFile(from, to, fsConstants.COPYFILE_FICLONE);
+  }
 }
 
 function checkSize(size: number): void {
@@ -492,7 +767,21 @@ function checkSize(size: number): void {
   }
 }
 
+/** Reason shown under Recently removed for the old version of a replaced artifact. */
+export const REPLACED_REASON = "Replaced by a newer version";
+
+export interface SaveResult {
+  record: ArtifactRecord;
+  /** The old version, kept under Recently removed, when the save replaced another agent's artifact. */
+  kept: RemovedArtifactRecord | null;
+}
+
 export async function saveArtifact(input: SaveArtifactInput): Promise<ArtifactRecord> {
+  return (await storeArtifact(input)).record;
+}
+
+/** Saves an artifact and reports the old version it kept, if any. */
+export async function storeArtifact(input: SaveArtifactInput): Promise<SaveResult> {
   const { storeKey } = input;
   assertStoreKey(storeKey);
   if ((input.content === undefined) === (input.sourcePath === undefined)) {
@@ -509,14 +798,30 @@ export async function saveArtifact(input: SaveArtifactInput): Promise<ArtifactRe
 
   const title = input.title.trim().slice(0, 200) || "Untitled";
 
-  return withLock(storeKey, async () => {
+  return withOwnerLock(storeKey, input.owner, async () => {
     const index = await loadIndex(storeKey);
-    const existingIndex =
+    let existingIndex =
       input.replaceId === undefined ? -1 : index.records.findIndex((a) => a.id === input.replaceId);
     if (input.replaceId !== undefined && existingIndex === -1) {
+      if (index.removed.some((record) => record.id === input.replaceId)) {
+        throw new Error(
+          `Artifact ${input.replaceId} was removed, so it can't be replaced. Save the new version without replace_id.`,
+        );
+      }
       throw new Error(`No artifact ${input.replaceId} in this project to replace`);
     }
+    const seen = input.replaceIfUnchanged;
+    const current = existingIndex === -1 ? null : index.records[existingIndex];
+    if (
+      current &&
+      seen &&
+      (current.updatedAt !== seen.updatedAt || current.agentId !== seen.agentId || current.origin !== seen.origin)
+    ) {
+      existingIndex = -1;
+    }
     const previous = existingIndex === -1 ? null : index.records[existingIndex];
+    // An agent can rework its own artifact freely. Someone else's old version stays restorable.
+    const keepPrevious = previous !== null && (previous.agentId === null || previous.agentId !== input.agent.id);
     const requestedName =
       input.filename ??
       (input.sourcePath !== undefined
@@ -544,7 +849,7 @@ export async function saveArtifact(input: SaveArtifactInput): Promise<ArtifactRe
       throw error;
     }
 
-    const now = new Date().toISOString();
+    const now = new Date(Date.now()).toISOString();
     const record: ArtifactRecord = {
       id,
       title,
@@ -564,7 +869,48 @@ export async function saveArtifact(input: SaveArtifactInput): Promise<ArtifactRe
     };
     artifactFilePath(storeKey, record);
 
-    // 2. Swap folders, keeping the old one until the index is written.
+    // 2. Keep another agent's old version: link its file into a staging folder under a new id.
+    // The live folder swap below works as without a kept version, so a crash at any point still
+    // leaves the old version under its own id or in the .old backup that the sweep puts back.
+    let kept: RemovedArtifactRecord | null = null;
+    let keptStaging: string | null = null;
+    if (previous && keepPrevious) {
+      const keptId = newArtifactId();
+      const keptStagingDir = `${path.join(filesDir(storeKey), keptId)}.staging-${randomBytes(4).toString("hex")}`;
+      try {
+        await mkdir(keptStagingDir, { recursive: true });
+        await linkOrCopy(artifactFilePath(storeKey, previous), path.join(keptStagingDir, previous.filename));
+        keptStaging = keptStagingDir;
+        kept = {
+          ...previous,
+          id: keptId,
+          removal: {
+            agentId: input.agent.id,
+            agentTitle: input.agent.title,
+            provider: input.agent.provider,
+            workspaceName: input.workspace.name,
+            reason: REPLACED_REASON,
+            at: now,
+          },
+        };
+      } catch (error) {
+        await rm(keptStagingDir, { recursive: true, force: true });
+        // The old file is gone (moved or deleted by hand), so there's nothing to keep.
+        if (!isMissing(error)) {
+          await rm(staging, { recursive: true, force: true });
+          throw error;
+        }
+      }
+    }
+
+    // Copying a large old version can take a while: a call canceled meanwhile changes nothing.
+    if (input.signal?.aborted) {
+      await rm(staging, { recursive: true, force: true });
+      if (keptStaging) await rm(keptStaging, { recursive: true, force: true });
+      input.signal.throwIfAborted();
+    }
+
+    // 3. Swap folders, keeping the old one until the index is written.
     let hadPrevious = false;
     try {
       await rename(dir, backup);
@@ -572,41 +918,180 @@ export async function saveArtifact(input: SaveArtifactInput): Promise<ArtifactRe
     } catch (error) {
       if (!isMissing(error)) {
         await rm(staging, { recursive: true, force: true });
+        if (keptStaging) await rm(keptStaging, { recursive: true, force: true });
         throw error;
       }
     }
+    let keptDir: string | null = null;
     try {
       await rename(staging, dir);
+      if (kept && keptStaging) {
+        // Before the index write, so the index never lists a kept version without its folder.
+        // A crash right after this leaves an unlisted folder, never a missing file.
+        const target = path.join(filesDir(storeKey), kept.id);
+        await rename(keptStaging, target);
+        keptDir = target;
+      }
       const records =
         existingIndex === -1
           ? [...index.records, record]
           : index.records.map((artifact, i) => (i === existingIndex ? record : artifact));
-      await writeIndex(storeKey, { records, unknown: index.unknown });
+      await writeIndex(storeKey, kept ? { ...index, records, removed: [...index.removed, kept] } : { ...index, records });
     } catch (error) {
-      // 3. Roll back so the index and the files still match.
+      // 4. Roll back so the index and the files still match. The live folder comes first.
       await rm(dir, { recursive: true, force: true });
       await rm(staging, { recursive: true, force: true });
       if (hadPrevious) await rename(backup, dir).catch(() => undefined);
+      if (keptStaging) await rm(keptStaging, { recursive: true, force: true });
+      if (keptDir) await rm(keptDir, { recursive: true, force: true });
       throw error;
     }
     if (hadPrevious) await rm(backup, { recursive: true, force: true });
     emitChange(storeKey);
-    return record;
+    return { record, kept };
   });
 }
 
-export async function deleteArtifact(storeKey: string, id: string): Promise<boolean> {
+export async function deleteArtifact(storeKey: string, id: string, owner?: StoreOwner): Promise<boolean> {
   assertArtifactId(id);
-  return withLock(storeKey, async () => {
+  return withOwnerLock(storeKey, owner, async () => {
     const index = await loadIndex(storeKey);
     const record = index.records.find((artifact) => artifact.id === id);
     if (!record) return false;
-    await writeIndex(storeKey, {
-      records: index.records.filter((artifact) => artifact.id !== id),
-      unknown: index.unknown,
-    });
+    await writeIndex(storeKey, { ...index, records: index.records.filter((artifact) => artifact.id !== id) });
     await rm(path.dirname(artifactFilePath(storeKey, record)), { recursive: true, force: true });
     emitChange(storeKey);
     return true;
+  });
+}
+
+/** Who removed artifacts, and why. */
+export interface Removal {
+  agentId: string | null;
+  agentTitle: string | null;
+  provider: string | null;
+  workspaceName: string | null;
+  reason: string | null;
+}
+
+function isExpired(record: RemovedArtifactRecord, cutoff: number): boolean {
+  return Date.parse(record.removal.at) < cutoff;
+}
+
+/**
+ * Deletes removed artifacts older than the retention time. Folders first, then the index, so a
+ * crash or a failed delete leaves the entry listed and the next call tries again. A folder that
+ * a live or unreadable entry also points to is never deleted.
+ */
+async function purgeExpired(storeKey: string, index: LoadedIndex): Promise<LoadedIndex> {
+  const cutoff = Date.now() - REMOVED_RETENTION_MS;
+  const expired = index.removed.filter((record) => isExpired(record, cutoff));
+  if (expired.length === 0) return index;
+  const kept = keptIds(index);
+  for (const record of index.removed) if (!isExpired(record, cutoff)) kept.add(record.id);
+  const gone = new Set<RemovedArtifactRecord>();
+  for (const record of expired) {
+    try {
+      if (!kept.has(record.id)) {
+        await rm(path.dirname(artifactFilePath(storeKey, record)), { recursive: true, force: true });
+      }
+      gone.add(record);
+    } catch (error) {
+      console.error(`[artifacts] could not delete expired artifact ${record.id}, will retry`, error);
+    }
+  }
+  if (gone.size === 0) return index;
+  const next = { ...index, removed: index.removed.filter((record) => !gone.has(record)) };
+  await writeIndex(storeKey, next);
+  return next;
+}
+
+/**
+ * Live artifacts, newest first, and the removed ones that haven't expired, newest removal first.
+ * An expired entry whose folder couldn't be deleted yet stays in index.json for the next try,
+ * but is never listed.
+ */
+export async function listWithRemoved(
+  storeKey: string,
+  owner?: StoreOwner,
+): Promise<{ artifacts: ArtifactRecord[]; removed: RemovedArtifactRecord[] }> {
+  const index = await withOwnerLock(storeKey, owner, async () => {
+    return purgeExpired(storeKey, await loadIndex(storeKey));
+  });
+  const cutoff = Date.now() - REMOVED_RETENTION_MS;
+  return {
+    artifacts: [...index.records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    removed: index.removed
+      .filter((record) => !isExpired(record, cutoff))
+      .sort((a, b) => b.removal.at.localeCompare(a.removal.at)),
+  };
+}
+
+/**
+ * Moves artifacts to the project's removed list. Their files stay where they are until they
+ * expire, so a restore is just an index change. Ids that aren't live artifacts are reported back.
+ * A canceled call changes nothing.
+ */
+export async function removeArtifacts(
+  storeKey: string,
+  ids: readonly string[],
+  removal: Removal,
+  options: { signal?: AbortSignal; owner?: StoreOwner } = {},
+): Promise<{ removed: ArtifactRecord[]; missing: string[] }> {
+  const { signal, owner } = options;
+  for (const id of ids) assertArtifactId(id);
+  signal?.throwIfAborted();
+  return withOwnerLock(storeKey, owner, async () => {
+    signal?.throwIfAborted();
+    const index = await purgeExpired(storeKey, await loadIndex(storeKey));
+    const wanted = new Set(ids);
+    const removed = index.records.filter((record) => wanted.has(record.id));
+    const found = new Set(removed.map((record) => record.id));
+    const missing = [...wanted].filter((id) => !found.has(id));
+    if (removed.length === 0) return { removed, missing };
+    const at = new Date(Date.now()).toISOString();
+    const reason = removal.reason?.trim().slice(0, 500) || null;
+    signal?.throwIfAborted();
+    await writeIndex(storeKey, {
+      ...index,
+      records: index.records.filter((record) => !found.has(record.id)),
+      // A restore that found a live copy may have left an older entry with the same id behind.
+      removed: [
+        ...index.removed.filter((record) => !found.has(record.id)),
+        ...removed.map((record) => ({ ...record, removal: { ...removal, at, reason } })),
+      ],
+    });
+    emitChange(storeKey);
+    return { removed, missing };
+  });
+}
+
+/**
+ * What a restore did: "restored", "gone" when the entry isn't there (already restored, or
+ * expired), "file-missing" when its file is gone, "already-live" when an artifact with that id
+ * is in the list again.
+ */
+export type RestoreStatus = "restored" | "gone" | "file-missing" | "already-live";
+
+/** Puts a removed artifact back in the list, unless it expired. */
+export async function restoreArtifact(storeKey: string, id: string, owner?: StoreOwner): Promise<RestoreStatus> {
+  assertArtifactId(id);
+  return withOwnerLock(storeKey, owner, async () => {
+    const index = await purgeExpired(storeKey, await loadIndex(storeKey));
+    const cutoff = Date.now() - REMOVED_RETENTION_MS;
+    // An expired entry can still be here when deleting its folder failed. It stays expired.
+    const entry = index.removed.find((record) => record.id === id && !isExpired(record, cutoff));
+    if (!entry) return "gone";
+    const { removal: _removal, ...record } = entry;
+    const live = index.records.some((item) => item.id === id);
+    const fileThere = await exists(artifactFilePath(storeKey, record));
+    const status: RestoreStatus = live ? "already-live" : fileThere ? "restored" : "file-missing";
+    await writeIndex(storeKey, {
+      ...index,
+      records: status === "restored" ? [...index.records, record] : index.records,
+      removed: index.removed.filter((item) => item.id !== id),
+    });
+    emitChange(storeKey);
+    return status;
   });
 }

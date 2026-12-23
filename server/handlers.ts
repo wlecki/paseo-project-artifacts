@@ -8,6 +8,7 @@ import type {
   listArtifactsRpc,
   openArtifactRpc,
   previewArtifactRpc,
+  restoreArtifactRpc,
   watchArtifactsSubscription,
 } from "../shared/artifacts";
 import { CHAT_TEXT_MAX_BYTES, type chatTextRpc } from "../shared/chat";
@@ -15,36 +16,55 @@ import {
   artifactFilePath,
   deleteArtifact,
   getArtifact,
-  listArtifacts,
+  listWithRemoved,
   onAnyStoreChange,
   readPrefix,
+  restoreArtifact,
   storeDir,
 } from "./store";
-import { resolveProject } from "./project";
+import { ProjectUnavailableError, lookupFailureMessage, projectSlugs, resolveProject, type ProjectRef } from "./project";
 import { cutUtf8 } from "./snapshot";
 
 const MAX_TEXT_PREVIEW_BYTES = 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 8 * 1024 * 1024;
 const LAUNCH_GRACE_MS = 1500;
 
+/**
+ * The panel's list. A workspace without a usable project is a normal answer, not an error, so
+ * the panel can explain it and doesn't retry. A failed lookup still throws.
+ */
 export async function handleList(
   { workspaceId }: RpcInput<typeof listArtifactsRpc>,
   { paseo }: PluginHandlerContext,
 ): Promise<RpcOutput<typeof listArtifactsRpc>> {
-  const project = await resolveProject(paseo, workspaceId);
-  return {
-    projectName: project.name,
-    storeDir: storeDir(project.slug),
-    artifacts: await listArtifacts(project.slug),
-  };
+  let project;
+  try {
+    project = await resolveProject(paseo, workspaceId);
+  } catch (error) {
+    if (error instanceof ProjectUnavailableError) {
+      return { status: "unavailable", reason: error.reason, message: error.message };
+    }
+    throw new Error(lookupFailureMessage(error));
+  }
+  const { artifacts, removed } = await listWithRemoved(project.slug, project.owner);
+  return { status: "ready", projectName: project.name, storeDir: storeDir(project.slug), artifacts, removed };
+}
+
+/** The project's store slug, or an error that says why there is none. */
+async function projectOf(paseo: PluginHandlerContext["paseo"], workspaceId: string): Promise<ProjectRef> {
+  try {
+    return await resolveProject(paseo, workspaceId);
+  } catch (error) {
+    throw new Error(lookupFailureMessage(error));
+  }
 }
 
 export async function handlePreview(
   { workspaceId, id }: RpcInput<typeof previewArtifactRpc>,
   { paseo }: PluginHandlerContext,
 ): Promise<RpcOutput<typeof previewArtifactRpc>> {
-  const { slug } = await resolveProject(paseo, workspaceId);
-  const record = await getArtifact(slug, id);
+  const { slug, owner } = await projectOf(paseo, workspaceId);
+  const record = await getArtifact(slug, id, owner);
   const file = artifactFilePath(slug, record);
   if (record.kind === "markdown" || record.kind === "text") {
     const { buffer, truncated } = await readPrefix(file, MAX_TEXT_PREVIEW_BYTES);
@@ -64,8 +84,8 @@ export async function handleChatText(
   { workspaceId, id, withText }: RpcInput<typeof chatTextRpc>,
   { paseo }: PluginHandlerContext,
 ): Promise<RpcOutput<typeof chatTextRpc>> {
-  const { slug } = await resolveProject(paseo, workspaceId);
-  const record = await getArtifact(slug, id);
+  const { slug, owner } = await projectOf(paseo, workspaceId);
+  const record = await getArtifact(slug, id, owner);
   const file = artifactFilePath(slug, record);
   if (!withText || (record.kind !== "markdown" && record.kind !== "text")) {
     return { path: file, text: null, truncated: false };
@@ -145,8 +165,8 @@ export async function handleOpen(
   { workspaceId, id, action }: RpcInput<typeof openArtifactRpc>,
   { paseo }: PluginHandlerContext,
 ): Promise<RpcOutput<typeof openArtifactRpc>> {
-  const { slug } = await resolveProject(paseo, workspaceId);
-  const record = await getArtifact(slug, id);
+  const { slug, owner } = await projectOf(paseo, workspaceId);
+  const record = await getArtifact(slug, id, owner);
   const file = artifactFilePath(slug, record);
   await stat(file);
   await launch(opener(file, action));
@@ -157,23 +177,44 @@ export async function handleDelete(
   { workspaceId, id }: RpcInput<typeof deleteArtifactRpc>,
   { paseo }: PluginHandlerContext,
 ): Promise<RpcOutput<typeof deleteArtifactRpc>> {
-  const { slug } = await resolveProject(paseo, workspaceId);
-  return { deleted: await deleteArtifact(slug, id) };
+  const { slug, owner } = await projectOf(paseo, workspaceId);
+  return { deleted: await deleteArtifact(slug, id, owner) };
+}
+
+export async function handleRestore(
+  { workspaceId, id }: RpcInput<typeof restoreArtifactRpc>,
+  { paseo }: PluginHandlerContext,
+): Promise<RpcOutput<typeof restoreArtifactRpc>> {
+  const { slug, owner } = await projectOf(paseo, workspaceId);
+  return { status: await restoreArtifact(slug, id, owner) };
 }
 
 /**
  * Must not return a promise: a resolved one closes the subscription. The listener is attached
  * right away and each change is matched to this workspace's project when it happens, so a slow
- * lookup can't leave a dead watch, and a project key change doesn't break it.
+ * lookup can't leave a dead watch, and a project key change doesn't break it. The match only
+ * reads, except when the project's key changed and its store hasn't moved yet: then it moves
+ * the store right away, like 1.2.0 did on every change, so the old slug doesn't stay claimable.
  */
 export function handleWatch(
   { workspaceId }: SubscriptionInput<typeof watchArtifactsSubscription>,
   { paseo, push, signal }: PluginSubscriptionContext<{ type: "changed" }>,
 ): void {
   const stop = onAnyStoreChange((storeKey) => {
-    void resolveProject(paseo, workspaceId)
+    void projectSlugs(paseo, workspaceId)
       .then(
-        (project) => project.slug === storeKey,
+        async (slugs) => {
+          // No project: no store of this workspace's can change.
+          if (slugs === null) return false;
+          // Two slugs: the key's and the one in projects.json. Move the store now.
+          if (slugs.size > 1) {
+            await resolveProject(paseo, workspaceId).catch((error: unknown) => {
+              console.error(`[artifacts] could not move the store of workspace ${workspaceId}`, error);
+            });
+            return true;
+          }
+          return slugs.has(storeKey);
+        },
         // Can't tell which project this is right now. A spare refetch is cheap.
         () => true,
       )

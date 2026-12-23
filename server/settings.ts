@@ -6,10 +6,11 @@ let ready = false;
 
 /**
  * Latest saved settings, or the defaults until the first read finishes or when stored data is
- * invalid. Capturing replies copies chat text to disk, so it stays off in both of those cases.
+ * invalid. Capturing replies copies chat text to disk and removal hides the user's files, so
+ * both stay off in those cases.
  */
 export function settings(): ArtifactSettingsValues {
-  return ready ? current : { ...current, captureAnswers: false };
+  return ready ? current : { ...current, captureAnswers: false, allowRemoval: false };
 }
 
 export function registerArtifactSettings(server: PluginServerContext): () => void {

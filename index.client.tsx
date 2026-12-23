@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ArtifactsPanel } from "./client/artifacts-panel";
+import { openWorkspacePanel } from "./client/open-panel";
 import { ArtifactSettingsScreen } from "./client/settings-screen";
 import { artifactAttachmentSource } from "./shared/attach";
 
@@ -23,8 +24,8 @@ export default function contribute(client: PluginClientContext) {
     title: "Open project artifacts",
     icon: "Package",
     context: "workspace",
-    onSelect({ openPanel }) {
-      openPanel("artifacts");
+    onSelect(context) {
+      openWorkspacePanel(context, "artifacts");
     },
   });
   return () => {};

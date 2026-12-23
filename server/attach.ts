@@ -4,7 +4,7 @@ import type { PluginAttachmentItem, RpcInput, RpcOutput } from "@getpaseo/plugin
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { ArtifactRecord } from "../shared/artifacts";
 import { ATTACH_RESOURCE_TYPE, type searchArtifactsRpc } from "../shared/attach";
-import { slugFor, withTimeout } from "./project";
+import { hostReportsKeys, slugFor, storageKeyFor, withTimeout } from "./project";
 import { ATTACH_TEXT_MAX_BYTES, type SnapshotContent, attachmentText, cutUtf8 } from "./snapshot";
 import { artifactFilePath, knownProjectSlugs, listStoreKeys, peekArtifacts, readPrefix } from "./store";
 
@@ -44,11 +44,18 @@ async function slugNames(paseo: PaseoApi): Promise<Map<string, string>> {
       withTimeout(paseo.projects.list(), NAMES_TIMEOUT_MS, "project list"),
       knownProjectSlugs(),
     ]);
-    for (const project of projects) {
-      const name = project.projectCustomName || project.projectDisplayName;
-      const key = project.projectKey ?? `path:${project.projectRootPath}`;
-      names.set(slugFor(key), name);
-      const known = slugs.get(project.projectId);
+    // Same key rule as resolveProject: the root folder only counts on hosts without any keys.
+    const hostHasKeys = hostReportsKeys(projects);
+    for (const project of projects as unknown[]) {
+      if (!project || typeof project !== "object") continue;
+      const record = project as Record<string, unknown>;
+      const name = [record.projectCustomName, record.projectDisplayName].find(
+        (value): value is string => typeof value === "string" && value.trim() !== "",
+      );
+      if (!name) continue;
+      const key = storageKeyFor(record, hostHasKeys);
+      if (key) names.set(slugFor(key), name);
+      const known = typeof record.projectId === "string" ? slugs.get(record.projectId) : undefined;
       if (known) names.set(known, name);
     }
   } catch (error) {

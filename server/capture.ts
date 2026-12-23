@@ -2,10 +2,9 @@ import { createHash } from "node:crypto";
 import type { PluginHookContext, PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
 import { WORKSPACE_ID_PATTERN, type ArtifactRecord } from "../shared/artifacts";
 import { capText, deliverableTitle, deliverableVerdict, finalReplyText, type TurnItem } from "./deliverable";
-import { HOOK_WORKSPACE_ALLOWLIST } from "./hook";
-import { resolveProject, withTimeout } from "./project";
+import { ProjectUnavailableError, resolveIdentity, resolveProject, withTimeout } from "./project";
 import { settings } from "./settings";
-import { artifactFilePath, listArtifacts, readPrefix, saveArtifact, slugify } from "./store";
+import { artifactFilePath, listWithRemoved, readPrefix, saveArtifact, slugify } from "./store";
 import { forgetTurn, lastToolSave, noteTurnStart } from "./tools";
 
 type TurnEvent = PluginHookPayload<"agent.turn.after">;
@@ -93,7 +92,13 @@ async function captureTurn(event: TurnEvent, { paseo, signal }: PluginHookContex
   if (agent.background || agent.parentAgentId !== null) return;
   const workspaceId = agent.workspaceId;
   if (!workspaceId || !WORKSPACE_ID_PATTERN.test(workspaceId)) return;
-  if (HOOK_WORKSPACE_ALLOWLIST && !HOOK_WORKSPACE_ALLOWLIST.includes(workspaceId)) return;
+  // No project means nowhere to save. Checked before the timeline read, from the shared cache.
+  try {
+    await resolveIdentity(paseo, workspaceId);
+  } catch (error) {
+    if (error instanceof ProjectUnavailableError) return;
+    throw error;
+  }
 
   const entries = await readTurn(paseo, agent.id, turnId);
   if (entries.length === 0) return;
@@ -115,14 +120,25 @@ async function captureTurn(event: TurnEvent, { paseo, signal }: PluginHookContex
   const verdict = deliverableVerdict(text, items);
   if (!verdict.accept) return skip(agent.id, verdict.reason, reply);
 
-  const project = await resolveProject(paseo, workspaceId);
+  let project;
+  try {
+    project = await resolveProject(paseo, workspaceId);
+  } catch (error) {
+    // The project went away while the turn was read.
+    if (error instanceof ProjectUnavailableError) return skip(agent.id, error.reason, reply);
+    throw error;
+  }
   const hash = hashOf(normalize(text));
   if (recent.get(project.slug)?.has(hash)) return skip(agent.id, "same text saved before", reply);
   // Claim the hash before any await, so a second event for the same text can't save it too.
   remember(project.slug, hash);
   try {
-    const records = await listArtifacts(project.slug);
-    const same = await findSameText(project.slug, records, text);
+    const { artifacts: records, removed } = await listWithRemoved(project.slug, project.owner);
+    const same =
+      (await findSameText(project.slug, records, text)) ?? (await findSameText(project.slug, removed, text));
+    // An agent removed this text before, so it isn't wanted in the list again. Best effort: only
+    // the newest DEDUPE_WINDOW text artifacts of each list are compared, and the in-memory hashes
+    // can keep skipping a text until the plugin restarts, even after its removed copy expired.
     if (same) return skip(agent.id, `same text as artifact ${same.id}`, reply);
     const title = deliverableTitle(text);
     // A reprint of a document the agent revised keeps one record per title.
@@ -136,10 +152,13 @@ async function captureTurn(event: TurnEvent, { paseo, signal }: PluginHookContex
       content: text,
       filename: earlier ? earlier.filename : filenameFor(title),
       replaceId: earlier?.id,
+      // Another agent may have replaced it while the texts were compared: then save a new one.
+      replaceIfUnchanged: earlier,
       agent: { id: agent.id, title: agent.title, provider: agent.provider },
       workspace: { id: workspaceId, name: project.workspaceName },
       origin: "auto",
       signal,
+      owner: project.owner,
     });
     console.log(`[artifacts] saved reply of agent ${agent.id} as ${record.id}${earlier ? " (replaced)" : ""}`);
   } catch (error) {

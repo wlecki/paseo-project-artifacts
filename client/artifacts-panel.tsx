@@ -8,6 +8,7 @@ import {
   useRpc,
   useSubscription,
   useTabState,
+  useWorkspace,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -15,12 +16,16 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Image, Platform, Pressable, type ScrollView as NativeScrollView, Text, View } from "react-native";
 import { z } from "zod";
 import {
+  REMOVED_RETENTION_DAYS,
   type ArtifactRecord,
+  type RemovedArtifactRecord,
   deleteArtifactRpc,
   listArtifactsRpc,
   openArtifactRpc,
   outputInstructions,
   previewArtifactRpc,
+  restoreArtifactRpc,
+  unavailableMessage,
   watchArtifactsSubscription,
 } from "../shared/artifacts";
 import { blockSeparator, chatTextRpc, fullTextBlock, referenceLine, selectionBlock } from "../shared/chat";
@@ -57,6 +62,15 @@ function useStyles(theme: Theme, compact: boolean) {
       },
       rowPressed: { backgroundColor: theme.colors.surface1 },
       rowBody: { flex: 1, gap: 2 },
+      footerRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 8,
+        paddingHorizontal: pad,
+        paddingVertical: 10,
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+      },
       rowTitle: { color: theme.colors.foreground, fontSize: 13, fontWeight: "500" as const },
       meta: { color: theme.colors.foregroundMuted, fontSize: 12 },
       empty: { padding: pad, gap: 10 },
@@ -126,6 +140,7 @@ function ActionButton({
   icon,
   label,
   danger,
+  disabled,
   onPress,
 }: {
   styles: Styles;
@@ -133,14 +148,17 @@ function ActionButton({
   icon: string;
   label: string;
   danger?: boolean;
+  disabled?: boolean;
   onPress: () => void;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={{ disabled: disabled === true }}
+      disabled={disabled}
       onPress={onPress}
-      style={[styles.button, danger ? styles.buttonDanger : null]}
+      style={[styles.button, danger ? styles.buttonDanger : null, disabled ? { opacity: 0.5 } : null]}
     >
       <Icon name={icon} size={14} color={danger ? theme.colors.statusDanger : theme.colors.foreground} />
       <Text style={danger ? styles.buttonDangerText : styles.buttonText}>{label}</Text>
@@ -311,9 +329,10 @@ function ArtifactDetail({
 
   const deleteMutation = useMutation({
     mutationFn: () => remove({ workspaceId, id: record.id }),
-    onSuccess: async () => {
+    onSuccess: async ({ deleted }) => {
       await queryClient.invalidateQueries({ queryKey: ["artifacts", workspaceId] });
-      toast.show("Artifact deleted", { variant: "success" });
+      if (deleted) toast.show("Artifact deleted", { variant: "success" });
+      else toast.error("This artifact was already deleted or removed.");
       onBack();
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : "Could not delete."),
@@ -492,8 +511,9 @@ function ArtifactDetail({
             styles={styles}
             theme={theme}
             icon="Trash2"
-            label={confirmDelete ? "Confirm delete" : "Delete"}
+            label={confirmDelete ? "Confirm delete" : "Delete permanently"}
             danger
+            disabled={deleteMutation.isPending}
             onPress={() => {
               if (confirmDelete) deleteMutation.mutate();
               else setConfirmDelete(true);
@@ -597,6 +617,94 @@ function ArtifactDetail({
   );
 }
 
+function removedBy(record: RemovedArtifactRecord): string {
+  return record.removal.agentTitle ?? record.removal.provider ?? "an agent";
+}
+
+/** Artifacts agents removed, with Restore. They are deleted for good when they expire. */
+function RemovedList({
+  workspaceId,
+  removed,
+  styles,
+  theme,
+  now,
+  onBack,
+}: {
+  workspaceId: string;
+  removed: RemovedArtifactRecord[];
+  styles: Styles;
+  theme: Theme;
+  now: number;
+  onBack: () => void;
+}) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const restore = useRpc(restoreArtifactRpc);
+  const restoreMutation = useMutation({
+    mutationFn: (id: string) => restore({ workspaceId, id }),
+    onSuccess: async ({ status }) => {
+      await queryClient.invalidateQueries({ queryKey: ["artifacts", workspaceId] });
+      if (status === "restored") toast.show("Artifact restored", { variant: "success" });
+      else if (status === "already-live") toast.show("This artifact is already in the list.");
+      else if (status === "file-missing") toast.error("This artifact can't be restored. Its file is gone.");
+      else toast.error("This artifact is no longer in Recently removed. It was restored or has expired.");
+    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : "Could not restore."),
+  });
+  return (
+    <View style={styles.screen}>
+      <View style={styles.header}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Back to all artifacts"
+          onPress={onBack}
+          style={styles.iconButton}
+        >
+          <Icon name="ArrowLeft" size={16} color={theme.colors.foreground} />
+        </Pressable>
+        <Text style={styles.headerTitle} numberOfLines={1}>
+          Recently removed{removed.length > 0 ? ` (${removed.length})` : ""}
+        </Text>
+      </View>
+      <ScrollView contentContainerStyle={styles.list}>
+        <Text style={[styles.body, { paddingHorizontal: 16, paddingVertical: 8 }]}>
+          Agents removed these. Each one is deleted for good {REMOVED_RETENTION_DAYS} days after it was removed.
+        </Text>
+        {removed.length === 0 ? (
+          <Text style={[styles.meta, { padding: 16 }]}>Nothing was removed.</Text>
+        ) : (
+          removed.map((record) => (
+            <View key={record.id} style={styles.row}>
+              <Icon name={kindIcon(record.kind)} size={16} color={theme.colors.foregroundMuted} />
+              <View style={styles.rowBody}>
+                <Text style={styles.rowTitle} numberOfLines={2}>
+                  {record.title}
+                </Text>
+                <Text style={styles.meta} numberOfLines={1}>
+                  {record.filename} · removed {formatWhen(record.removal.at, now)} by {removedBy(record)}
+                </Text>
+                {record.removal.reason ? (
+                  <Text style={styles.meta} numberOfLines={2}>
+                    {record.removal.reason}
+                  </Text>
+                ) : null}
+              </View>
+              <ActionButton
+                styles={styles}
+                theme={theme}
+                icon="Undo2"
+                label="Restore"
+                disabled={restoreMutation.isPending}
+                onPress={() => restoreMutation.mutate(record.id)}
+              />
+            </View>
+          ))
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
 export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorkspacePanelProps) {
   const styles = useStyles(theme, layout.compact);
   const toast = useToast();
@@ -604,10 +712,14 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
   const list = useRpc(listArtifactsRpc);
   const [state, setState] = useTabState(tab, tabStateSchema, { selectedId: null });
   const [now, setNow] = useState(() => Date.now());
+  const [showRemoved, setShowRemoved] = useState(false);
+  // The app knows when a workspace has no project (Paseo 0.22+), so there's nothing to ask for.
+  const noProject = useWorkspace(workspaceId, (workspace) => workspace.projectId == null) === true;
 
   const listQuery = useQuery({
     queryKey: ["artifacts", workspaceId],
     queryFn: () => list({ workspaceId }),
+    enabled: !noProject,
   });
 
   const watch = useSubscription(watchArtifactsSubscription, { workspaceId }, () => {
@@ -635,10 +747,30 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
     }
   }
 
-  const artifacts = listQuery.data?.artifacts ?? [];
+  const ready = listQuery.data?.status === "ready" ? listQuery.data : null;
+  const unavailable = noProject
+    ? unavailableMessage("no-project")
+    : listQuery.data?.status === "unavailable"
+      ? listQuery.data.message
+      : null;
+  const artifacts = ready?.artifacts ?? [];
+  const removed = ready?.removed ?? [];
   const selected = state.selectedId ? artifacts.find((a) => a.id === state.selectedId) : undefined;
 
-  if (selected) {
+  if (showRemoved && ready && unavailable === null) {
+    return (
+      <RemovedList
+        workspaceId={workspaceId}
+        removed={removed}
+        styles={styles}
+        theme={theme}
+        now={now}
+        onBack={() => setShowRemoved(false)}
+      />
+    );
+  }
+
+  if (selected && unavailable === null) {
     return (
       <ArtifactDetail
         workspaceId={workspaceId}
@@ -655,18 +787,18 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
       <View style={styles.header}>
         <Text style={styles.headerTitle} numberOfLines={1}>
           Artifacts{artifacts.length > 0 ? ` (${artifacts.length})` : ""}
-          {listQuery.data?.projectName ? (
-            <Text style={styles.meta}> · {listQuery.data.projectName}</Text>
-          ) : null}
+          {ready?.projectName ? <Text style={styles.meta}> · {ready.projectName}</Text> : null}
         </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Copy output instructions for agents"
-          onPress={copyInstructions}
-          style={styles.iconButton}
-        >
-          <Icon name="ClipboardCopy" size={16} color={theme.colors.foregroundMuted} />
-        </Pressable>
+        {unavailable === null ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Copy output instructions for agents"
+            onPress={copyInstructions}
+            style={styles.iconButton}
+          >
+            <Icon name="ClipboardCopy" size={16} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Refresh artifacts"
@@ -676,7 +808,13 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
           <Icon name="RefreshCw" size={16} color={theme.colors.foregroundMuted} />
         </Pressable>
       </View>
-      {listQuery.isError ? (
+      {unavailable !== null ? (
+        <View style={styles.empty}>
+          <Text style={styles.emptyTitle}>No artifacts in this workspace</Text>
+          <Text style={styles.body}>{unavailable}</Text>
+          <Text style={styles.body}>Open a workspace that belongs to a project to see its artifacts.</Text>
+        </View>
+      ) : listQuery.isError ? (
         <Text style={styles.error}>
           {listQuery.error instanceof Error ? listQuery.error.message : "Could not load artifacts."}
         </Text>
@@ -697,6 +835,9 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
           >
             <Text style={styles.primaryButtonText}>Copy output instructions</Text>
           </Pressable>
+          {removed.length > 0 ? (
+            <RemovedLink styles={styles} theme={theme} count={removed.length} onPress={() => setShowRemoved(true)} />
+          ) : null}
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.list}>
@@ -724,8 +865,35 @@ export function ArtifactsPanel({ theme, layout, workspaceId, tab }: PluginWorksp
               </View>
             </Pressable>
           ))}
+          {removed.length > 0 ? (
+            <RemovedLink styles={styles} theme={theme} count={removed.length} onPress={() => setShowRemoved(true)} />
+          ) : null}
         </ScrollView>
       )}
     </View>
+  );
+}
+
+function RemovedLink({
+  styles,
+  theme,
+  count,
+  onPress,
+}: {
+  styles: Styles;
+  theme: Theme;
+  count: number;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Show ${count} recently removed artifact${count === 1 ? "" : "s"}`}
+      onPress={onPress}
+      style={({ pressed }) => [styles.footerRow, pressed ? styles.rowPressed : null]}
+    >
+      <Icon name="Trash2" size={14} color={theme.colors.foregroundMuted} />
+      <Text style={styles.meta}>Recently removed ({count})</Text>
+    </Pressable>
   );
 }

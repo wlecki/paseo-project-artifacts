@@ -4,6 +4,7 @@ import {
   listArtifactsRpc,
   openArtifactRpc,
   previewArtifactRpc,
+  restoreArtifactRpc,
   watchArtifactsSubscription,
 } from "./shared/artifacts";
 import { searchArtifactsRpc } from "./shared/attach";
@@ -15,6 +16,7 @@ import {
   handleList,
   handleOpen,
   handlePreview,
+  handleRestore,
   handleWatch,
 } from "./server/handlers";
 import { registerCaptureHook } from "./server/capture";
@@ -27,6 +29,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(previewArtifactRpc, handlePreview);
   server.handle(openArtifactRpc, handleOpen);
   server.handle(deleteArtifactRpc, handleDelete);
+  server.handle(restoreArtifactRpc, handleRestore);
   server.handle(watchArtifactsSubscription, handleWatch);
   server.handle(chatTextRpc, handleChatText);
   server.handle(searchArtifactsRpc, handleSearch);

@@ -4,6 +4,10 @@
   "description": "Everything your agents make for you, in one tab per project.",
   "icon": "assets/icon.png",
   "media": [
+    "assets/listing-cover.png",
+    "assets/listing-auto.png",
+    "assets/listing-chat.png",
+    "assets/listing-cleanup.png",
     "assets/screenshot-explorer.png",
     "assets/screenshot-markdown.png",
     "assets/screenshot-image.png",
