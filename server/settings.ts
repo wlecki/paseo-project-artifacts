@@ -5,12 +5,10 @@ let current: ArtifactSettingsValues = DEFAULT_SETTINGS;
 let ready = false;
 
 /**
- * Latest saved settings, or the defaults until the first read finishes or when stored data is
- * invalid. Capturing replies copies chat text to disk and removal hides the user's files, so
- * both stay off in those cases.
+ * Wait for valid settings before approving tools, copying replies to disk or allowing removal.
  */
 export function settings(): ArtifactSettingsValues {
-  return ready ? current : { ...current, captureAnswers: false, allowRemoval: false };
+  return ready ? current : { ...current, autoApproveTools: false, captureAnswers: false, allowRemoval: false };
 }
 
 export function registerArtifactSettings(server: PluginServerContext): () => void {

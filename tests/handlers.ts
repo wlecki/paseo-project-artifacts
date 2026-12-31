@@ -1,5 +1,5 @@
 // Panel RPCs, the change watch, attachment search and permission answers.
-import { advance, checkStoreRoot, done, eq, fakePaseo, ok, projectWorkspace, rejection, root, sleep, standaloneWorkspace, storeFolders } from "./env";
+import { advance, checkStoreRoot, done, eq, fakePaseo, fakeServer, ok, projectWorkspace, rejection, root, sleep, standaloneWorkspace, storeFolders } from "./env";
 
 const store = await import(root + "/server/store.ts");
 const handlers = await import(root + "/server/handlers.ts");
@@ -130,25 +130,62 @@ ok(
 ok(permissions.isOwnToolRequest({ ...request("anything"), mcp: { server: "paseo", tool: "artifacts_list" } } as never), "mcp identity: list is ours");
 ok(!permissions.isOwnToolRequest({ ...request("mcp__paseo__artifacts_save"), mcp: { server: "paseo", tool: "artifacts_remove" } } as never), "mcp identity: remove wins over the name");
 ok(!permissions.isOwnToolRequest({ ...request("mcp__paseo__artifacts_save"), mcp: { server: "other", tool: "artifacts_save" } } as never), "mcp identity: another server's tool");
-const hooks = new Map<string, (...args: unknown[]) => Promise<unknown>>();
-const server = {
-  addHook: (name: string, handler: (...args: unknown[]) => Promise<unknown>) => {
-    hooks.set(name, handler);
-    return () => hooks.delete(name);
-  },
-  registerSettings: () => ({
-    read: async () => ({ status: "ready", values: { autoApproveTools: true, appendInstruction: true, captureAnswers: true, allowRemoval: true } }),
-    subscribe: () => () => undefined,
-  }),
-} as never;
-settingsModule.registerArtifactSettings(server);
+const { server, hooks, setSettings } = fakeServer();
 permissions.registerPermissionHook(server);
-await sleep(0);
 const permission = hooks.get("agent.permission.before")!;
-await permission({ agent: { id: "agent-1" }, request: request("mcp__paseo__artifacts_remove") }, { paseo });
-eq(state.calls.permission, 0, "remove prompt left for the user");
-await permission({ agent: { id: "agent-1" }, request: request("mcp__paseo__artifacts_save") }, { paseo });
-eq(state.calls.permission, 1, "save prompt answered");
+const legacy = { paseo };
+const current = { paseo, account: {}, origin: {} };
+const ask = (request: unknown, context: unknown = current) => permission({ agent, request }, context);
+const save = request("mcp__paseo__artifacts_save");
+eq(await ask(save), undefined, "wait for the saved approval setting");
+settingsModule.registerArtifactSettings(server);
+await sleep(0);
+
+const title = "Read project artifact";
+const approval = {
+  ...request("CodexMcpElicitation"),
+  id: "req-2",
+  metadata: { serverName: "paseo" },
+  description: 'Allow the paseo MCP server to run tool "artifacts_save"?',
+};
+const byTitle = { ...request("other"), title, metadata: { rawRequest: { toolCall: { title, name: "paseo.artifacts_read" } } } };
+for (const allowed of [
+  save, approval, byTitle,
+  { ...request("artifacts_list"), metadata: { serverName: "paseo" } },
+  {
+    ...request("read"),
+    detail: { filePath: "paseo-artifacts_read" },
+    metadata: { rawRequest: { toolCall: { _meta: { tool_name: "paseo__artifacts_read" } } } },
+  },
+  ...["artifacts_save", "artifacts_list", "artifacts_read"].map(tool => ({ ...request("tool"), mcp: { server: "paseo", tool } })),
+]) {
+  eq(await ask(allowed), { type: "allow" }, `decision for ${allowed.name}`);
+}
+for (const blocked of [
+  request("mcp__paseo__artifacts_remove"), request("artifacts_save"), request("mcp__other__artifacts_save"),
+  request("mcp__paseo__artifacts_save_extra"), request("/tmp/paseo.artifacts_save"),
+  { ...save, kind: "question" }, { ...save, metadata: { serverName: "other" } },
+  { ...save, mcp: { server: "paseo" } }, { ...save, mcp: { server: "other", tool: "artifacts_save" } },
+  { ...save, mcp: { server: "paseo", tool: "artifacts_remove" } },
+  { ...request("artifacts_remove"), mcp: { server: "paseo", tool: "artifacts_save" } },
+  { ...approval, name: "shell" }, { ...approval, description: 'Delete "artifacts_save"?' },
+  { ...request("edit"), detail: { filePath: "paseo.artifacts_save" } },
+  { ...save, metadata: { rawRequest: { toolCall: { name: "other.artifacts_save" } } } },
+  { ...byTitle, metadata: { rawRequest: { toolCall: { title } } } },
+  { ...byTitle, metadata: { rawRequest: { toolCall: { title, name: "other.artifacts_read" } } } },
+]) {
+  for (const context of [legacy, current]) eq(await ask(blocked, context), undefined, `leave ${blocked.name} pending`);
+}
+setSettings({ autoApproveTools: false });
+for (const context of [legacy, current]) eq(await ask(save, context), undefined, "approval disabled");
+eq(state.calls.permission, 0, "no direct answers on decision hosts or for skipped requests");
+
+setSettings({ autoApproveTools: true });
+const actions = [{ id: "always", behavior: "allow" }, { id: "once", behavior: "allow" }];
+eq(await ask({ ...save, actions }, legacy), undefined, "legacy hook returns no decision");
+eq(state.permissionResponses, [{ requestId: save.id, response: { behavior: "allow", selectedActionId: "once" } }], "one legacy answer");
+eq(await ask(approval, legacy), undefined, "legacy approval by server and tool");
+eq(state.permissionResponses[1], { requestId: approval.id, response: { behavior: "allow" } }, "plain allow without actions");
 
 {
   // The project's key changed and its store hasn't moved yet: the next change anywhere moves it

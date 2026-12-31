@@ -1,4 +1,4 @@
-import type { PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookPayload, PluginHookResult, PluginServerContext } from "@getpaseo/plugin/server";
 import { settings } from "./settings";
 import { artifactTools, removeArtifactTool } from "./tools";
 
@@ -8,7 +8,7 @@ type PermissionRequest = PluginHookPayload<"agent.permission.before">["request"]
 const PASEO_SERVER = "paseo";
 /** Only the tools that read or add. artifacts_remove is left to the user on purpose. */
 const TOOL_NAMES = new Set(artifactTools.map((tool) => tool.name));
-const TOOL_TITLES = new Set(artifactTools.map((tool) => tool.title).filter((title) => !!title));
+const TOOL_TITLES = new Map(artifactTools.map((tool) => [tool.title, tool.name]));
 /** Plugin tools that always go to the user. A request that mentions one is never auto-approved. */
 const MANUAL_NAMES = [removeArtifactTool.name];
 const MANUAL_TITLES = new Set([removeArtifactTool.title].filter((title) => !!title));
@@ -17,9 +17,9 @@ const MANUAL_TITLES = new Set([removeArtifactTool.title].filter((title) => !!tit
  * The whole string is "<server><separator><tool>": mcp__paseo__x, paseo__x, paseo-x or paseo.x.
  * Anchored and without "/", so a file path like /home/me/paseo/artifacts_save never matches.
  */
-const QUALIFIED_TOOL = new RegExp(`^(?:mcp__)?${PASEO_SERVER}(?:__|[-.])([a-z_]+)$`);
-/** A quoted tool name inside a sentence, e.g. 'run tool "artifacts_save"?'. */
-const QUOTED_TOOL = /"([a-z_]+)"/g;
+const QUALIFIED_TOOL = new RegExp(`^(?:mcp__${PASEO_SERVER}__|${PASEO_SERVER}(?:__|[-.]))([a-z_]+)$`);
+/** Older hosts pass the tool name in the MCP approval message. */
+const MCP_APPROVAL = /^Allow the paseo MCP server to run tool "([a-z_]+)"\?$/;
 
 function field(record: unknown, ...path: string[]): string | null {
   let value: unknown = record;
@@ -44,6 +44,8 @@ function mentionsManualTool(request: PermissionRequest): boolean {
     request.description,
     field(request.detail, "filePath"),
     field(request.metadata, "rawRequest", "toolCall", "title"),
+    field(request.metadata, "rawRequest", "toolCall", "name"),
+    field(request.metadata, "rawRequest", "toolCall", "_meta", "tool_name"),
   ];
   return texts.some(
     (text) =>
@@ -56,38 +58,38 @@ function qualifiedTool(text: string | null): string | null {
   return match ? match[1] : null;
 }
 
-/**
- * True only when the request clearly names one of this plugin's tools. When the host says which
- * MCP server and tool the request is for, only that counts. Otherwise a request that mentions a
- * tool that always needs the user is refused, and then several forms are accepted, each strict:
- * 1. The tool name qualified with Paseo's MCP server, in the request name or detail path.
- * 2. The request says it comes from Paseo's MCP server and quotes one of our tool names.
- * 3. The request title is one of our tool titles, and the provider's raw tool call has the same title.
- * Anything else stays pending for the user.
- */
+/** Prefer the host's MCP identity. Never fall back to a display name for a malformed identity. */
 export function isOwnToolRequest(request: PermissionRequest): boolean {
-  if (request.kind !== "tool") return false;
-
-  const mcp = mcpTool(request);
-  if (mcp) return mcp.server === PASEO_SERVER && TOOL_NAMES.has(mcp.tool);
-  if (mentionsManualTool(request)) return false;
-
-  for (const text of [request.name, field(request.detail, "filePath")]) {
-    const tool = qualifiedTool(text);
-    if (tool !== null) return TOOL_NAMES.has(tool);
+  if (request.kind !== "tool" || mentionsManualTool(request)) return false;
+  const server = field(request.metadata, "serverName");
+  if (server !== null && server !== PASEO_SERVER) return false;
+  if ("mcp" in request) {
+    const mcp = mcpTool(request);
+    return mcp !== null && mcp.server === PASEO_SERVER && TOOL_NAMES.has(mcp.tool);
   }
 
-  if (field(request.metadata, "serverName") === PASEO_SERVER) {
-    if (TOOL_NAMES.has(request.name)) return true;
-    const quoted = [...(request.description ?? "").matchAll(QUOTED_TOOL)].map((match) => match[1]);
-    return quoted.length === 1 && TOOL_NAMES.has(quoted[0]);
+  const name = qualifiedTool(request.name);
+  const call = request.metadata?.rawRequest;
+  if (call) {
+    // ACP can copy a tool's title into both fields. Check the actual tool behind the title or path.
+    const rawName = field(call, "toolCall", "name") ?? field(call, "toolCall", "_meta", "tool_name");
+    const tool = qualifiedTool(rawName);
+    if (!tool || !TOOL_NAMES.has(tool)) return false;
+    if (name !== null) return name === tool;
+    if (qualifiedTool(field(request.detail, "filePath")) === tool) return true;
+    return (
+      request.title !== undefined &&
+      TOOL_TITLES.get(request.title) === tool &&
+      field(call, "toolCall", "title") === request.title
+    );
   }
 
-  if (request.title !== undefined && TOOL_TITLES.has(request.title)) {
-    return field(request.metadata, "rawRequest", "toolCall", "title") === request.title;
-  }
-
-  return false;
+  if (name !== null) return TOOL_NAMES.has(name);
+  if (server !== PASEO_SERVER) return false;
+  if (TOOL_NAMES.has(request.name)) return true;
+  if (request.name !== "CodexMcpElicitation") return false;
+  const match = MCP_APPROVAL.exec(request.description ?? "");
+  return !!match && TOOL_NAMES.has(match[1]);
 }
 
 /** Picks a one-time allow when the provider offers named actions, else a plain allow. */
@@ -104,13 +106,19 @@ function allowOnce(request: PermissionRequest): { behavior: "allow"; selectedAct
  * artifacts_remove is not in that list: hiding the user's files always goes through the usual prompt.
  */
 export function registerPermissionHook(server: PluginServerContext): () => void {
-  return server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+  return server.addHook("agent.permission.before", async ({ agent, request }, context) => {
     try {
       if (!settings().autoApproveTools || !isOwnToolRequest(request)) return;
-      await paseo.agents.ref(agent.id).respondToPermission({
-        requestId: request.id,
-        response: allowOnce(request),
-      });
+      // Paseo added caller context with decision hooks. Older hosts ignore return values
+      // and already have a pending request when this hook runs.
+      const decision = "account" in context || "origin" in context ? ({ type: "allow" } as const) : undefined;
+      if (!decision) {
+        await context.paseo.agents.ref(agent.id).respondToPermission({
+          requestId: request.id,
+          response: allowOnce(request),
+        });
+      }
+      return decision as PluginHookResult<"agent.permission.before">;
     } catch (error) {
       // Already answered, or the agent went away. The prompt stays as it was.
       console.error("[artifacts] could not auto-approve a tool request", error);

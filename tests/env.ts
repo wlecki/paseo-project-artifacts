@@ -128,7 +128,7 @@ export function fakePaseo() {
     workspaces: new Map<string, Answer<FakeWorkspace | null>>(),
     projects: [] as FakeProject[] | Error | "hang" | Deferred<FakeProject[]>,
     calls: { refresh: 0, list: 0, timeline: 0, permission: 0 },
-    timeline: { entries: [] as unknown[], hasOlder: false, startCursor: null as string | null },
+    timeline: async (_agentId: string, _options: unknown): Promise<unknown> => ({ entries: [], hasOlder: false }),
     permissionResponses: [] as unknown[],
   };
   const paseo = {
@@ -149,11 +149,11 @@ export function fakePaseo() {
       },
     },
     agents: {
-      ref: (_id: string) => ({
+      ref: (id: string) => ({
         timeline: {
-          refetch: async () => {
+          refetch: async (options: unknown) => {
             state.calls.timeline++;
-            return state.timeline;
+            return state.timeline(id, options);
           },
         },
         respondToPermission: async (response: unknown) => {

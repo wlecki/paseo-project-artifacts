@@ -14,8 +14,9 @@ type TimelinePage = Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["timel
 const MAX_CAPTURE_BYTES = 200 * 1024;
 const CUT_NOTE = "\n\n[Cut at 200 KB. The full reply is in the agent's chat.]\n";
 const READ_TIMEOUT_MS = 10_000;
-/** Older pages to read when a newer turn already started before the first read. */
-const MAX_PAGES_BACK = 2;
+/** Bound the page walk and the rows we keep. Older hosts can send a whole turn at once. */
+const MAX_PAGES = 16;
+const MAX_ROWS = MAX_PAGES * 200;
 /** A tool save this long before the turn's first row still counts for the turn. */
 const SAVE_SLACK_MS = 1000;
 /** Recent Markdown and text artifacts compared against a new reply. */
@@ -50,17 +51,58 @@ function skip(agentId: string, reason: string, reply?: string): void {
   console.log(`[artifacts] reply of agent ${agentId} not saved: ${reason}`);
 }
 
-/** The turn's rows. Pages back a little when a newer turn or a notice row is already the latest. */
-async function readTurn(paseo: Paseo, agentId: string, turnId: string) {
+/** Walk back past newer turns. Even with wholeTurns, a page can stop mid-turn. */
+async function readTurn(paseo: Paseo, agentId: string, turnId: string, signal: AbortSignal) {
   const timeline = paseo.agents.ref(agentId).timeline;
-  const read = (options: Parameters<typeof timeline.refetch>[0]): Promise<TimelinePage> =>
-    withTimeout(timeline.refetch(options), READ_TIMEOUT_MS, "timeline read");
-  let page = await read({ direction: "tail", limit: 1, wholeTurns: true });
-  for (let back = 0; ; back++) {
-    const entries = page.entries.filter((entry) => entry.turnId === turnId);
-    if (entries.length > 0 || back >= MAX_PAGES_BACK || !page.hasOlder || !page.startCursor) return entries;
-    page = await read({ direction: "before", cursor: page.startCursor, limit: 1, wholeTurns: true });
+  const deadline = Date.now() + READ_TIMEOUT_MS;
+  const entries: TimelinePage["entries"] = [];
+  let cursor: TimelinePage["startCursor"] = null;
+  let rows = 0;
+  for (let count = 0; count < MAX_PAGES; count++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || signal.aborted) return [];
+    const page: TimelinePage = await withTimeout(
+      timeline.refetch({
+        ...(cursor ? { direction: "before", cursor } : { direction: "tail" }),
+        limit: 1,
+        wholeTurns: true,
+      }),
+      remaining,
+      "timeline read",
+    );
+    rows += page.entries.length;
+    if (signal.aborted || rows > MAX_ROWS || !page.entries.length || page.agentId !== agentId) return [];
+    if (page.error || page.reset || page.gap || page.staleCursor || (!cursor && page.hasNewer)) return [];
+
+    const next = page.startCursor;
+    if (cursor && page.epoch !== cursor.epoch) return [];
+    if (typeof page.hasOlder !== "boolean" || (page.hasOlder && !next)) return [];
+    if (next) {
+      if (!next.epoch || next.epoch !== page.epoch || !Number.isSafeInteger(next.seq) || next.seq <= 0) return [];
+      if (next.seq !== page.entries[0].seqStart || (cursor && next.seq >= cursor.seq)) return [];
+    }
+
+    let reachedStart = false;
+    let before = cursor?.seq ?? Infinity;
+    for (let i = page.entries.length - 1; i >= 0; i--) {
+      const entry = page.entries[i];
+      if (!Number.isSafeInteger(entry.seqStart) || entry.seqStart <= 0 || entry.seqStart >= before) return [];
+      before = entry.seqStart;
+      if (entry.turnId === turnId) {
+        if (reachedStart) return [];
+        entries.push(entry);
+      } else if (!entry.turnId && !reachedStart) {
+        // A notice can sit between two rows of the same turn.
+        if (entry.item.type !== "notification") return [];
+      } else if (entries.length) {
+        reachedStart = true;
+      }
+    }
+    if (reachedStart || !page.hasOlder) return entries.reverse();
+    cursor = next;
   }
+  // We couldn't verify the start of the turn. An earlier edit could rule out capture.
+  return [];
 }
 
 /** A recent Markdown or text artifact with the same text, whoever saved it. */
@@ -100,7 +142,7 @@ async function captureTurn(event: TurnEvent, { paseo, signal }: PluginHookContex
     throw error;
   }
 
-  const entries = await readTurn(paseo, agent.id, turnId);
+  const entries = await readTurn(paseo, agent.id, turnId, signal);
   if (entries.length === 0) return;
   const items: TurnItem[] = entries.map((entry) => entry.item);
   const reply = finalReplyText(items);
