@@ -25,7 +25,9 @@ Everything your agents make for you, in one [Paseo](https://paseo.sh) tab. Repor
 paseo plugin install git:wlecki/paseo-project-artifacts
 ```
 
-Needs Paseo 0.17.4 or newer. Read about [settings and data storage](OVERVIEW.md) or see [what changed](CHANGELOG.md).
+Needs Paseo 0.17.4 or newer. To let agents work with artifacts, enable tool injection and use a provider that supports Paseo's plugin tools. The tools work even if the provider skips extra instructions.
+
+Read about [settings and data storage](OVERVIEW.md) or see [what changed](CHANGELOG.md).
 
 ## Development
 

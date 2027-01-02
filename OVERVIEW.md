@@ -24,7 +24,7 @@ Workspaces without a project (No project in the sidebar) have no artifacts. Agen
 All four options in Settings → Plugins → Project artifacts are on by default.
 
 - **Approve artifact tools without asking** applies only to save, list and read requests the plugin can verify. Paseo still asks before removal unless your agent skips prompts.
-- **Tell agents about artifacts** adds instructions when an agent session opens.
+- **Tell agents about artifacts** adds instructions to new chats if the provider accepts them. Agents can still use the tools without those instructions.
 - **Save finished answers automatically** saves replies that read like standalone documents.
 - **Let agents remove artifacts** gives agents the removal tool when a session opens.
 
@@ -37,4 +37,4 @@ Optional: to try the agent changes in a few places first, create `~/.paseo/plugi
 - The attach picker lists artifacts from all your projects.
 - Saved items stay until you delete them in the tab, or an agent removes them and 30 days pass.
 
-Needs Paseo 0.17.4 or newer, with tool injection on. Tested on Linux.
+Needs Paseo 0.17.4 or newer. To let agents work with artifacts, enable tool injection and use a provider that supports Paseo's plugin tools. Tested on Linux.
